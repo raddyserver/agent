@@ -1,0 +1,18 @@
+[Unit]
+Description=Raddy Node Agent (mTLS Control Endpoint)
+Documentation=https://github.com/raddyserver/agent
+After=network-online.target raddy.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/raddy/agent.env
+ExecStart=/usr/local/bin/raddy-agent
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

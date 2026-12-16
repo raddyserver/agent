@@ -1,0 +1,126 @@
+use std::{net::SocketAddr, path::PathBuf};
+
+use anyhow::{Context, Result, bail};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use clap::Parser;
+use serde::{Deserialize, Serialize};
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "raddy-agent",
+    version,
+    about = "Lightweight mTLS node agent for Raddy reverse proxy"
+)]
+pub struct AgentConfig {
+    /// Listen address for incoming mTLS requests from raddy-panel.
+    #[arg(long, env = "AGENT_LISTEN", default_value = "0.0.0.0:2222")]
+    pub listen: SocketAddr,
+
+    /// Base64-encoded JSON certificate bundle issued by raddy-panel (NODE_CERT).
+    #[arg(long, env = "NODE_CERT")]
+    pub node_cert: Option<String>,
+
+    /// Path to Panel Root CA certificate PEM (alternative to NODE_CERT).
+    #[arg(long, env = "AGENT_CA_CERT")]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Path to node server certificate PEM (alternative to NODE_CERT).
+    #[arg(long, env = "AGENT_SERVER_CERT")]
+    pub server_cert: Option<PathBuf>,
+
+    /// Path to node server private key PEM (alternative to NODE_CERT).
+    #[arg(long, env = "AGENT_SERVER_KEY")]
+    pub server_key: Option<PathBuf>,
+
+    /// Path to the `raddy` binary used for `validate` and version checks.
+    #[arg(long, env = "RADDY_BIN", default_value = "/usr/local/bin/raddy")]
+    pub raddy_bin: PathBuf,
+
+    /// Path to the active Raddy configuration file (`Raddyfile` or `raddy.json`).
+    #[arg(
+        long,
+        env = "RADDY_CONFIG_PATH",
+        default_value = "/etc/raddy/Raddyfile"
+    )]
+    pub config_path: PathBuf,
+
+    /// Subdirectory name (relative to config_path's parent) where managed files are stored.
+    #[arg(long, env = "RADDY_MANAGED_DIR", default_value = "managed")]
+    pub managed_dir: String,
+
+    /// Local Raddy metrics/health HTTP endpoint (e.g. http://127.0.0.1:9100).
+    #[arg(
+        long,
+        env = "RADDY_METRICS_URL",
+        default_value = "http://127.0.0.1:9100"
+    )]
+    pub metrics_url: String,
+
+    /// Optional PID file of the running Raddy process (for direct SIGUSR1 reload).
+    #[arg(long, env = "RADDY_PID_FILE")]
+    pub raddy_pid_file: Option<PathBuf>,
+
+    /// Optional custom reload command executed via `sh -c` (defaults to PID SIGUSR1 or `systemctl reload raddy`).
+    #[arg(long, env = "RADDY_RELOAD_CMD")]
+    pub reload_cmd: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeCertBundle {
+    pub ca_cert_pem: String,
+    pub server_cert_pem: String,
+    pub server_key_pem: String,
+}
+
+impl AgentConfig {
+    pub fn load_cert_bundle(&self) -> Result<NodeCertBundle> {
+        if let Some(raw) = &self.node_cert {
+            let trimmed = raw.trim();
+            let decoded = STANDARD
+                .decode(trimmed)
+                .context("NODE_CERT must be valid base64")?;
+            let bundle: NodeCertBundle =
+                serde_json::from_slice(&decoded).context("NODE_CERT payload must be valid JSON")?;
+            return Ok(bundle);
+        }
+        let (Some(ca), Some(cert), Some(key)) =
+            (&self.ca_cert, &self.server_cert, &self.server_key)
+        else {
+            bail!(
+                "either NODE_CERT (--node-cert) or all of --ca-cert, --server-cert, --server-key must be set"
+            );
+        };
+        Ok(NodeCertBundle {
+            ca_cert_pem: std::fs::read_to_string(ca)
+                .with_context(|| format!("could not read CA cert {}", ca.display()))?,
+            server_cert_pem: std::fs::read_to_string(cert)
+                .with_context(|| format!("could not read server cert {}", cert.display()))?,
+            server_key_pem: std::fs::read_to_string(key)
+                .with_context(|| format!("could not read server key {}", key.display()))?,
+        })
+    }
+
+    pub fn config_dir(&self) -> Result<PathBuf> {
+        self.config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .context("RADDY_CONFIG_PATH must have a parent directory")
+    }
+
+    pub fn managed_dir_path(&self) -> Result<PathBuf> {
+        let dir = self.config_dir()?;
+        if self.managed_dir.is_empty()
+            || self.managed_dir.contains('/')
+            || self.managed_dir.contains('\\')
+            || self.managed_dir == "."
+            || self.managed_dir == ".."
+        {
+            bail!(
+                "RADDY_MANAGED_DIR must be a single safe directory name, got {:?}",
+                self.managed_dir
+            );
+        }
+        Ok(dir.join(&self.managed_dir))
+    }
+}
