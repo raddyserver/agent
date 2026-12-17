@@ -445,6 +445,9 @@ async fn verify_reload(
                 && let Some((ok_now, err_now)) = extract_reload_counts(Some(&metrics))
             {
                 if err_now > err_before {
+                    if let Some(detail) = recent_raddy_reload_error().await {
+                        bail!("raddy rejected reload: {detail}");
+                    }
                     bail!("raddy rejected the reloaded configuration (reloads.error incremented)");
                 }
                 if ok_now > ok_before {
@@ -461,4 +464,47 @@ async fn verify_reload(
     // No metrics endpoint configured/reachable before reload — still give Raddy a moment and check healthz if present.
     tokio::time::sleep(Duration::from_millis(150)).await;
     Ok(())
+}
+
+/// Best-effort extraction of the most recent reload rejection error from systemd's journal
+/// so the control panel shows the exact reason (e.g. port bind permission denied, missing cert).
+async fn recent_raddy_reload_error() -> Option<String> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new("journalctl")
+            .args([
+                "-u",
+                "raddy.service",
+                "--since",
+                "15 seconds ago",
+                "-n",
+                "16",
+                "--no-pager",
+                "-o",
+                "cat",
+            ])
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.contains("reload rejected") || trimmed.contains("error=") {
+            if let Some((_, after)) = trimmed.split_once("error=") {
+                let clean = after.trim();
+                if !clean.is_empty() {
+                    return Some(clean.to_owned());
+                }
+            }
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
 }
