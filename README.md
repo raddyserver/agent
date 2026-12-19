@@ -20,7 +20,7 @@ cp -n agent.env.example agent.env
 docker compose up -d
 ```
 
-Only ports `80`, `443` (`raddy`) and `8481` (`agent`) are published on the host. When deploying a `Raddyfile` profile to Docker nodes, use `metrics 0.0.0.0:9100` inside the global `{ ... }` block so the agent can scrape `http://raddy:9100` privately over the Compose bridge.
+Only ports `80`, `443` (`raddy`) and `8481` (`agent`) are published on the host. When deploying a `Raddyfile` profile to Docker nodes, use `metrics_addr 0.0.0.0:9100` inside the global `{ ... }` block so the agent can scrape `http://raddy:9100` privately over the Compose bridge.
 
 ## Quick start (bare-metal systemd)
 
