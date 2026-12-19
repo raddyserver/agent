@@ -77,13 +77,14 @@ jobs:
             --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
             .
           docker run --rm --platform "linux/$ARCH" "raddy-agent-build:$ARCH" --version
+          docker run --rm --platform "linux/$ARCH" --entrypoint /usr/local/bin/raddy "raddy-agent-build:$ARCH" --version
           tmp=$(mktemp -d)
           cid=$(docker create --platform "linux/$ARCH" "raddy-agent-build:$ARCH")
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
           docker cp "$cid:/usr/local/bin/raddy-agent" "$tmp/raddy-agent"
-          cp README.md deploy/raddy-agent.service "$tmp/"
+          cp README.md deploy/raddy-agent.service deploy/docker-compose.yml deploy/agent.env.example "$tmp/"
           mkdir -p dist
-          tar -C "$tmp" -czf "dist/raddy-agent-linux-$ARCH.tar.gz" raddy-agent raddy-agent.service README.md
+          tar -C "$tmp" -czf "dist/raddy-agent-linux-$ARCH.tar.gz" raddy-agent raddy-agent.service docker-compose.yml agent.env.example README.md
           docker save "raddy-agent-build:$ARCH" | gzip > "dist/raddy-agent-image-linux-$ARCH.tar.gz"
       - uses: actions/upload-artifact@v4
         with:

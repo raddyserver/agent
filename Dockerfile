@@ -1,3 +1,17 @@
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS raddy-fetch
+ARG RADDY_VERSION=v0.6.0-rc.11
+ARG TARGETARCH
+RUN set -eux; \
+    apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    curl -fsSL "https://github.com/raddyserver/raddy/releases/download/${RADDY_VERSION}/raddy-linux-${arch}.tar.gz" -o "/tmp/raddy-linux-${arch}.tar.gz"; \
+    curl -fsSL "https://github.com/raddyserver/raddy/releases/download/${RADDY_VERSION}/SHA256SUMS" -o /tmp/SHA256SUMS; \
+    (cd /tmp && grep "  raddy-linux-${arch}.tar.gz\$" SHA256SUMS | sha256sum -c -); \
+    tar -xzf "/tmp/raddy-linux-${arch}.tar.gz" -C /tmp raddy; \
+    chmod 0755 /tmp/raddy
+
 FROM --platform=$BUILDPLATFORM rust:1.94.0-bookworm AS builder
 ARG BUILDARCH
 ARG TARGETARCH
@@ -21,11 +35,11 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates procps \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system raddy \
-    && useradd --system --gid raddy --home-dir /nonexistent --shell /usr/sbin/nologin raddy \
-    && mkdir -p /etc/raddy \
-    && chown raddy:raddy /etc/raddy
+    && groupadd --gid 10001 raddy \
+    && useradd --uid 10001 --gid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin raddy \
+    && install -d -o 10001 -g 10001 -m 0755 /etc/raddy
 COPY --from=builder /tmp/raddy-agent /usr/local/bin/raddy-agent
-USER raddy:raddy
+COPY --from=raddy-fetch /tmp/raddy /usr/local/bin/raddy
+USER 10001:10001
 EXPOSE 8481
 ENTRYPOINT ["/usr/local/bin/raddy-agent"]

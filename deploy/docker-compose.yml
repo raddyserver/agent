@@ -1,0 +1,59 @@
+services:
+  init:
+    image: ghcr.io/raddyserver/agent:${AGENT_VERSION:-v0.1.0-rc.3}
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        chown -R 10001:10001 /etc/raddy
+        if [ ! -f /etc/raddy/Raddyfile ]; then
+          printf '{\n    metrics 0.0.0.0:9100\n}\n\nhttp://:80 {\n    respond /healthz "ok" 200\n}\n' > /etc/raddy/Raddyfile
+          chown 10001:10001 /etc/raddy/Raddyfile
+        fi
+    volumes:
+      - raddy_etc:/etc/raddy
+    restart: "no"
+
+  raddy:
+    image: ghcr.io/raddyserver/raddy:${RADDY_VERSION:-v0.6.0-rc.11}
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - raddy_etc:/etc/raddy
+      - raddy_data:/data
+    networks:
+      - raddy
+
+  agent:
+    image: ghcr.io/raddyserver/agent:${AGENT_VERSION:-v0.1.0-rc.3}
+    restart: unless-stopped
+    depends_on:
+      raddy:
+        condition: service_started
+    pid: "service:raddy"
+    ports:
+      - "${AGENT_PORT:-8481}:8481"
+    env_file:
+      - ./agent.env
+    environment:
+      AGENT_LISTEN: 0.0.0.0:8481
+      RADDY_BIN: /usr/local/bin/raddy
+      RADDY_CONFIG_PATH: /etc/raddy/Raddyfile
+      RADDY_METRICS_URL: ${RADDY_METRICS_URL:-http://raddy:9100}
+    volumes:
+      - raddy_etc:/etc/raddy
+    networks:
+      - raddy
+
+networks:
+  raddy:
+    driver: bridge
+
+volumes:
+  raddy_etc:
+  raddy_data:

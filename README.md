@@ -9,6 +9,19 @@ Lightweight TLS 1.3 mTLS node agent for centralized management of [Raddy](https:
 - Stores **zero** knowledge of the panel's IP, domain, or CA private key.
 - Validates every staged configuration (`Raddyfile` or `raddy.json` + relative managed files) inside a private `0700` staging directory via isolated `raddy validate` before touching live files, swaps atomically (`0600` for secret files/keys without TOCTOU), reloads via `SIGUSR1`, and automatically rolls back if swap fails or Raddy rejects the reload.
 
+## Quick start (Docker Compose: `raddy` + `raddy-agent`)
+
+Both containers run non-root as `10001:10001` without `docker.sock` or `network_mode: host`, sharing `/etc/raddy`, a private bridge network (for `http://raddy:9100` metrics), and `pid: "service:raddy"` for native `SIGUSR1` reloads:
+
+```sh
+cd deploy
+cp -n agent.env.example agent.env
+# Paste NODE_CERT from raddy-panel into agent.env
+docker compose up -d
+```
+
+Only ports `80`, `443` (`raddy`) and `8481` (`agent`) are published on the host. When deploying a `Raddyfile` profile to Docker nodes, use `metrics 0.0.0.0:9100` inside the global `{ ... }` block so the agent can scrape `http://raddy:9100` privately over the Compose bridge.
+
 ## Quick start (bare-metal systemd)
 
 Create `/etc/raddy/agent.env` using the `NODE_CERT` generated when adding the node in `raddy-panel`:
