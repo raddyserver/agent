@@ -6,6 +6,11 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use sysinfo::System;
+#[cfg(unix)]
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
 use tokio::{sync::RwLock, task::JoinHandle, time::MissedTickBehavior};
 use tracing::warn;
 
@@ -18,8 +23,11 @@ use crate::{
 const VERSION_CACHE_TTL: Duration = Duration::from_secs(60);
 const HOST_METRICS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const RADDY_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const RADDY_SCRAPE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_RADDY_METRICS_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RADDY_HEALTHZ_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
+const MAX_UNIX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 
 type CachedVersion = Option<(Option<String>, Instant)>;
 
@@ -39,7 +47,7 @@ impl TelemetryCollector {
 
     pub(crate) fn with_intervals(version_ttl: Duration, host_refresh_interval: Duration) -> Self {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(2))
+            .timeout(RADDY_SCRAPE_TIMEOUT)
             .build()
             .expect("reqwest client builds");
 
@@ -91,6 +99,22 @@ impl TelemetryCollector {
     }
 
     pub async fn fetch_raddy_metrics(&self, config: &AgentConfig) -> Option<serde_json::Value> {
+        #[cfg(unix)]
+        if is_unix_metrics_scheme(&config.metrics_url) {
+            let Some(sock_path) = resolve_unix_metrics_path(&config.metrics_url, config) else {
+                warn!(
+                    metrics_url = %config.metrics_url,
+                    "invalid Unix domain socket RADDY_METRICS_URL"
+                );
+                return None;
+            };
+            let (status, bytes) =
+                unix_http_get(&sock_path, "/metrics?format=json", MAX_RADDY_METRICS_BYTES).await?;
+            if !(200..300).contains(&status) {
+                return None;
+            }
+            return serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+        }
         let base = config.metrics_url.trim_end_matches('/');
         let url = format!("{base}/metrics?format=json");
         let resp = self.http.get(url).send().await.ok()?;
@@ -102,6 +126,20 @@ impl TelemetryCollector {
     }
 
     pub async fn check_raddy_healthz(&self, config: &AgentConfig) -> bool {
+        #[cfg(unix)]
+        if is_unix_metrics_scheme(&config.metrics_url) {
+            let Some(sock_path) = resolve_unix_metrics_path(&config.metrics_url, config) else {
+                warn!(
+                    metrics_url = %config.metrics_url,
+                    "invalid Unix domain socket RADDY_METRICS_URL"
+                );
+                return false;
+            };
+            return matches!(
+                unix_http_get(&sock_path, "/healthz", MAX_RADDY_HEALTHZ_BYTES).await,
+                Some((status, _)) if (200..300).contains(&status)
+            );
+        }
         let base = config.metrics_url.trim_end_matches('/');
         let url = format!("{base}/healthz");
         match self.http.get(url).send().await {
@@ -242,4 +280,181 @@ pub fn sha256_bytes(bytes: &[u8]) -> String {
 pub async fn sha256_file(path: &Path) -> Option<String> {
     let bytes = tokio::fs::read(path).await.ok()?;
     Some(sha256_bytes(&bytes))
+}
+
+#[cfg(unix)]
+fn is_unix_metrics_scheme(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("unix:") || trimmed.starts_with("unix/")
+}
+
+/// Parses a Unix domain socket metrics URL into its filesystem path:
+/// - `unix:///etc/raddy/metrics.sock` -> `Some("/etc/raddy/metrics.sock")`
+/// - `unix//etc/raddy/metrics.sock` -> `Some("/etc/raddy/metrics.sock")`
+/// - `unix:/etc/raddy/metrics.sock` -> `Some("/etc/raddy/metrics.sock")`
+/// - `unix/metrics.sock` -> `Some("metrics.sock")`
+#[cfg(unix)]
+pub(crate) fn parse_unix_metrics_path(url: &str) -> Option<&Path> {
+    let trimmed = url.trim();
+    let raw = if let Some(rest) = trimmed.strip_prefix("unix://") {
+        rest.starts_with('/').then_some(rest)?
+    } else if let Some(rest) = trimmed.strip_prefix("unix:") {
+        (rest.starts_with('/') || rest.starts_with("./") || rest.starts_with("../"))
+            .then_some(rest)?
+    } else {
+        trimmed.strip_prefix("unix/")?
+    };
+    if raw.is_empty()
+        || raw.ends_with('/')
+        || raw.contains('\0')
+        || matches!(raw.rsplit('/').next(), None | Some("" | "." | ".."))
+    {
+        return None;
+    }
+    Some(Path::new(raw))
+}
+
+/// Resolves a Unix metrics socket URL, interpreting relative paths against the parent
+/// directory of `RADDY_CONFIG_PATH` (matching `raddy`'s relative `metrics_addr` resolution).
+#[cfg(unix)]
+pub(crate) fn resolve_unix_metrics_path(
+    url: &str,
+    config: &AgentConfig,
+) -> Option<std::path::PathBuf> {
+    let path = parse_unix_metrics_path(url)?;
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    if let Ok(dir) = config.config_dir() {
+        return Some(dir.join(path));
+    }
+    Some(path.to_path_buf())
+}
+
+#[cfg(unix)]
+async fn unix_http_get(
+    sock_path: &Path,
+    target: &str,
+    max_body_bytes: usize,
+) -> Option<(u16, Vec<u8>)> {
+    tokio::time::timeout(
+        RADDY_SCRAPE_TIMEOUT,
+        unix_http_get_inner(sock_path, target, max_body_bytes),
+    )
+    .await
+    .ok()?
+}
+
+#[cfg(unix)]
+async fn unix_http_get_inner(
+    sock_path: &Path,
+    target: &str,
+    max_body_bytes: usize,
+) -> Option<(u16, Vec<u8>)> {
+    let mut stream = UnixStream::connect(sock_path).await.ok()?;
+    let request = format!("GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.ok()?;
+
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() > MAX_UNIX_RESPONSE_HEADER_BYTES {
+            warn!(
+                max_bytes = MAX_UNIX_RESPONSE_HEADER_BYTES,
+                "local raddy Unix socket response headers exceeded size cap"
+            );
+            return None;
+        }
+    };
+
+    let head = std::str::from_utf8(&raw[..header_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next()?;
+    let mut status_parts = status_line.split_whitespace();
+    let version = status_parts.next()?;
+    if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return None;
+    }
+    let status: u16 = status_parts.next()?.parse().ok()?;
+
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            let parsed: usize = value.trim().parse().ok()?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return None;
+            }
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && value.to_ascii_lowercase().contains("chunked")
+        {
+            warn!("local raddy Unix socket returned unsupported chunked transfer-encoding");
+            return None;
+        }
+    }
+
+    let body_start = header_end + 4;
+    let mut body = raw.split_off(body_start);
+
+    if let Some(expected) = content_length {
+        if expected > max_body_bytes {
+            warn!(
+                content_length = expected,
+                max_bytes = max_body_bytes,
+                "local raddy Unix socket response exceeded size cap"
+            );
+            return None;
+        }
+        if body.len() > expected {
+            body.truncate(expected);
+            return Some((status, body));
+        }
+        body.reserve(expected - body.len());
+        while body.len() < expected {
+            let remaining = expected - body.len();
+            let to_read = remaining.min(chunk.len());
+            let n = stream.read(&mut chunk[..to_read]).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        return Some((status, body));
+    }
+
+    if body.len() > max_body_bytes {
+        warn!(
+            max_bytes = max_body_bytes,
+            "local raddy Unix socket streamed response exceeded size cap"
+        );
+        return None;
+    }
+    loop {
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        if body.len().saturating_add(n) > max_body_bytes {
+            warn!(
+                max_bytes = max_body_bytes,
+                "local raddy Unix socket streamed response exceeded size cap"
+            );
+            return None;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Some((status, body))
 }

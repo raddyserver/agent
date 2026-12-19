@@ -30,10 +30,11 @@ const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub async fn serve(config: AgentConfig) -> Result<()> {
     let bundle = config.load_cert_bundle()?;
     let acceptor = build_mtls_acceptor(&bundle)?;
-    let listener = TcpListener::bind(config.listen)
+    let listen_addr = config.effective_listen();
+    let listener = TcpListener::bind(listen_addr)
         .await
-        .with_context(|| format!("could not bind agent listener on {}", config.listen))?;
-    info!(listen = %config.listen, config = %config.config_path.display(), "raddy-agent listening (TLS 1.3 mTLS)");
+        .with_context(|| format!("could not bind agent listener on {listen_addr}"))?;
+    info!(listen = %listen_addr, config = %config.config_path.display(), "raddy-agent listening (TLS 1.3 mTLS)");
 
     let state = Arc::new(AppState {
         config,
@@ -172,6 +173,7 @@ mod tests {
         let encoded = STANDARD.encode(serde_json::to_vec(&bundle).unwrap());
         AgentConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
+            port: crate::config::OptionalPort(None),
             node_cert: Some(encoded),
             ca_cert: None,
             server_cert: None,
@@ -324,6 +326,7 @@ mod tests {
 
         let config = AgentConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
+            port: crate::config::OptionalPort(None),
             node_cert: Some(encoded),
             ca_cert: None,
             server_cert: None,
@@ -942,5 +945,145 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_metrics_and_healthz_scraping_works_with_caps() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::UnixListener,
+        };
+
+        use crate::metrics::parse_unix_metrics_path;
+
+        for (raw, expected) in [
+            ("unix:///etc/raddy/metrics.sock", "/etc/raddy/metrics.sock"),
+            ("unix//etc/raddy/metrics.sock", "/etc/raddy/metrics.sock"),
+            ("unix:/etc/raddy/metrics.sock", "/etc/raddy/metrics.sock"),
+            ("unix/metrics.sock", "metrics.sock"),
+        ] {
+            assert_eq!(parse_unix_metrics_path(raw), Some(Path::new(expected)));
+        }
+        for bad in [
+            "http://127.0.0.1:9100",
+            "unix://host/metrics.sock",
+            "unix/",
+            "unix///",
+            "unix:///tmp/",
+            "unix//bad\0.sock",
+        ] {
+            assert_eq!(parse_unix_metrics_path(bad), None, "must reject {bad:?}");
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("metrics.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let Ok(n) = stream.read(&mut req_buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, ctype, body): (&str, &str, String) = if first_line
+                        .starts_with("GET /metrics?format=json ")
+                    {
+                        (
+                                "200 OK",
+                                "application/json",
+                                r#"{"uptime_seconds":42,"since_reload_seconds":7,"reloads":{"ok":2,"error":0}}"#.to_owned(),
+                            )
+                    } else if first_line.starts_with("GET /healthz ") {
+                        ("200 OK", "text/plain; charset=utf-8", "ok\n".to_owned())
+                    } else {
+                        ("404 Not Found", "text/plain", "not found\n".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg_path = tmp.path().join("Raddyfile");
+        std::fs::write(&cfg_path, ":80 { respond ok }\n").unwrap();
+        let fake_raddy = tmp.path().join("fake-raddy-unix.sh");
+        write_executable_script(
+            &fake_raddy,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"raddy 0.6.0-rc.12\"; exit 0; fi\nexit 0\n",
+        );
+
+        let mut cfg = test_agent_config(fake_raddy, cfg_path, Some("true".to_owned()));
+        cfg.metrics_url = format!("unix://{}", sock_path.display());
+        let telemetry = TelemetryCollector::new();
+
+        assert!(telemetry.check_raddy_healthz(&cfg).await);
+        let metrics = telemetry.fetch_raddy_metrics(&cfg).await.unwrap();
+        assert_eq!(metrics["uptime_seconds"], 42);
+        assert_eq!(metrics["since_reload_seconds"], 7);
+
+        let collected = telemetry.collect(&cfg).await;
+        assert!(collected.raddy_healthy);
+        assert_eq!(
+            collected.raddy_version.as_deref(),
+            Some("raddy 0.6.0-rc.12")
+        );
+        assert_eq!(collected.raddy.as_ref().unwrap()["since_reload_seconds"], 7);
+
+        // Also test oversized Content-Length rejection on Unix socket.
+        let big_sock = tmp.path().join("big.sock");
+        let big_listener = UnixListener::bind(&big_sock).unwrap();
+        let big_server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = big_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                let resp =
+                    "HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\nConnection: close\r\n\r\n{}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mut big_cfg = cfg.clone();
+        big_cfg.metrics_url = format!("unix://{}", big_sock.display());
+        assert!(telemetry.fetch_raddy_metrics(&big_cfg).await.is_none());
+
+        // F-07: Relative unix/ path resolves against config_path's parent directory.
+        let mut rel_cfg = cfg.clone();
+        rel_cfg.metrics_url = "unix/metrics.sock".to_owned();
+        assert!(telemetry.check_raddy_healthz(&rel_cfg).await);
+        assert_eq!(
+            telemetry.fetch_raddy_metrics(&rel_cfg).await.unwrap()["uptime_seconds"],
+            42
+        );
+
+        // F-09: Malformed unix:// URL fails cleanly without falling back to HTTP.
+        let mut bad_unix_cfg = cfg.clone();
+        bad_unix_cfg.metrics_url = "unix://host/metrics.sock".to_owned();
+        assert!(!telemetry.check_raddy_healthz(&bad_unix_cfg).await);
+        assert!(telemetry.fetch_raddy_metrics(&bad_unix_cfg).await.is_none());
+
+        // F-09: Verify OptionalPort handles empty string, rejects 0, and overrides AGENT_LISTEN port.
+        use crate::config::OptionalPort;
+        assert_eq!("".parse::<OptionalPort>().unwrap(), OptionalPort(None));
+        assert_eq!("   ".parse::<OptionalPort>().unwrap(), OptionalPort(None));
+        assert!("0".parse::<OptionalPort>().is_err());
+        assert_eq!(
+            "9481".parse::<OptionalPort>().unwrap(),
+            OptionalPort(Some(9481))
+        );
+        let mut port_cfg = cfg;
+        port_cfg.listen = "0.0.0.0:8481".parse().unwrap();
+        port_cfg.port = OptionalPort(Some(9481));
+        assert_eq!(port_cfg.effective_listen(), "0.0.0.0:9481".parse().unwrap());
+
+        server.abort();
+        let _ = big_server.await;
     }
 }

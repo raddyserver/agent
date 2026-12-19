@@ -1,9 +1,31 @@
-use std::{net::SocketAddr, path::PathBuf};
+use std::{net::SocketAddr, path::PathBuf, str::FromStr};
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use clap::Parser;
 use serde::{Deserialize, Serialize};
+
+/// Optional TCP port parsed from `AGENT_PORT` (treats empty string as unset and rejects port `0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OptionalPort(pub Option<u16>);
+
+impl FromStr for OptionalPort {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self(None));
+        }
+        let port: u16 = trimmed
+            .parse()
+            .map_err(|_| format!("invalid port {trimmed:?}; expected an integer in 1..=65535"))?;
+        if port == 0 {
+            return Err("AGENT_PORT must be in 1..=65535".to_owned());
+        }
+        Ok(Self(Some(port)))
+    }
+}
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -15,6 +37,10 @@ pub struct AgentConfig {
     /// Listen address for incoming mTLS requests from raddy-panel.
     #[arg(long, env = "AGENT_LISTEN", default_value = "0.0.0.0:8481")]
     pub listen: SocketAddr,
+
+    /// Optional port override for incoming mTLS requests (overrides the port in `AGENT_LISTEN`).
+    #[arg(long, env = "AGENT_PORT", default_value = "")]
+    pub port: OptionalPort,
 
     /// Base64-encoded JSON certificate bundle issued by raddy-panel (NODE_CERT).
     #[arg(long, env = "NODE_CERT")]
@@ -48,7 +74,7 @@ pub struct AgentConfig {
     #[arg(long, env = "RADDY_MANAGED_DIR", default_value = "managed")]
     pub managed_dir: String,
 
-    /// Local Raddy metrics/health HTTP endpoint (e.g. http://127.0.0.1:9100).
+    /// Local Raddy metrics/health HTTP endpoint (e.g. `http://127.0.0.1:9100` or `unix:///etc/raddy/metrics.sock`).
     #[arg(
         long,
         env = "RADDY_METRICS_URL",
@@ -73,6 +99,13 @@ pub struct NodeCertBundle {
 }
 
 impl AgentConfig {
+    pub fn effective_listen(&self) -> SocketAddr {
+        match self.port.0 {
+            Some(port) => SocketAddr::new(self.listen.ip(), port),
+            None => self.listen,
+        }
+    }
+
     pub fn load_cert_bundle(&self) -> Result<NodeCertBundle> {
         if let Some(raw) = &self.node_cert {
             let trimmed = raw.trim();
