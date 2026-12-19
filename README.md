@@ -4,7 +4,7 @@ Lightweight TLS 1.3 mTLS node agent for centralized management of [Raddy](https:
 
 ## Security model (`Panel -> Node` mTLS)
 
-- Runs alongside `raddy` on each proxy node and listens on `AGENT_LISTEN` (default `0.0.0.0:2222`) using mandatory **TLS 1.3 mutual TLS**.
+- Runs alongside `raddy` on each proxy node and listens on `AGENT_LISTEN` (default `0.0.0.0:8481`) using mandatory **TLS 1.3 mutual TLS**.
 - Only accepts requests presenting a client certificate signed by the Panel Root CA inside `NODE_CERT`.
 - Stores **zero** knowledge of the panel's IP, domain, or CA private key.
 - Validates every staged configuration (`Raddyfile` or `raddy.json` + relative managed files) inside a private `0700` staging directory via isolated `raddy validate` before touching live files, swaps atomically (`0600` for secret files/keys without TOCTOU), reloads via `SIGUSR1`, and automatically rolls back if swap fails or Raddy rejects the reload.
@@ -14,7 +14,7 @@ Lightweight TLS 1.3 mTLS node agent for centralized management of [Raddy](https:
 Create `/etc/raddy/agent.env` using the `NODE_CERT` generated when adding the node in `raddy-panel`:
 
 ```dotenv
-AGENT_LISTEN=0.0.0.0:2222
+AGENT_LISTEN=0.0.0.0:8481
 NODE_CERT=<base64-bundle-from-panel>
 RADDY_BIN=/usr/local/bin/raddy
 RADDY_CONFIG_PATH=/etc/raddy/Raddyfile

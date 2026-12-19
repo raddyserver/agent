@@ -27,5 +27,5 @@ RUN apt-get update \
     && chown raddy:raddy /etc/raddy
 COPY --from=builder /tmp/raddy-agent /usr/local/bin/raddy-agent
 USER raddy:raddy
-EXPOSE 2222
+EXPOSE 8481
 ENTRYPOINT ["/usr/local/bin/raddy-agent"]

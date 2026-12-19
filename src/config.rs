@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 )]
 pub struct AgentConfig {
     /// Listen address for incoming mTLS requests from raddy-panel.
-    #[arg(long, env = "AGENT_LISTEN", default_value = "0.0.0.0:2222")]
+    #[arg(long, env = "AGENT_LISTEN", default_value = "0.0.0.0:8481")]
     pub listen: SocketAddr,
 
     /// Base64-encoded JSON certificate bundle issued by raddy-panel (NODE_CERT).
