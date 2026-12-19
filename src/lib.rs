@@ -5,21 +5,27 @@ pub mod metrics;
 pub mod tls;
 pub mod types;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto::Builder as AutoServerBuilder,
     service::TowerToHyperService,
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::{
     api::AppState, config::AgentConfig, deploy::DeployManager, metrics::TelemetryCollector,
     tls::build_mtls_acceptor,
 };
+
+const MAX_CONCURRENT_CONNECTIONS: usize = 256;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn serve(config: AgentConfig) -> Result<()> {
     let bundle = config.load_cert_bundle()?;
@@ -35,6 +41,7 @@ pub async fn serve(config: AgentConfig) -> Result<()> {
         deploy: DeployManager::new(),
     });
     let app = api::router(state);
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     loop {
         tokio::select! {
@@ -50,12 +57,21 @@ pub async fn serve(config: AgentConfig) -> Result<()> {
                         continue;
                     }
                 };
+                let permit = match Arc::clone(&conn_semaphore).try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        warn!(%peer, limit = MAX_CONCURRENT_CONNECTIONS, "connection limit reached; dropping connection");
+                        drop(tcp);
+                        continue;
+                    }
+                };
                 let _ = tcp.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let app = app.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let tls = match tokio::time::timeout(
-                        std::time::Duration::from_secs(10),
+                        TLS_HANDSHAKE_TIMEOUT,
                         acceptor.accept(tcp),
                     ).await {
                         Ok(Ok(stream)) => stream,
@@ -69,7 +85,17 @@ pub async fn serve(config: AgentConfig) -> Result<()> {
                         }
                     };
                     let service = TowerToHyperService::new(app);
-                    if let Err(err) = AutoServerBuilder::new(TokioExecutor::new())
+                    let mut server_builder = AutoServerBuilder::new(TokioExecutor::new());
+                    server_builder
+                        .http1()
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(HTTP1_HEADER_READ_TIMEOUT);
+                    server_builder
+                        .http2()
+                        .timer(TokioTimer::new())
+                        .keep_alive_interval(Some(HTTP2_KEEPALIVE_INTERVAL))
+                        .keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT);
+                    if let Err(err) = server_builder
                         .serve_connection(TokioIo::new(tls), service)
                         .await
                     {
@@ -101,7 +127,11 @@ async fn shutdown_signal() {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+        time::Duration,
+    };
 
     use axum::{
         body::Body,
@@ -120,9 +150,40 @@ mod tests {
     use super::*;
     use crate::{
         config::NodeCertBundle,
-        deploy::validate_rel_path,
+        deploy::{SAFE_SUBPROCESS_PATH, parse_safe_pid, trigger_reload, validate_rel_path},
         types::{DeployRequest, ManagedFilePayload},
     };
+
+    fn write_executable_script(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    fn test_agent_config(
+        fake_raddy: PathBuf,
+        cfg_path: PathBuf,
+        reload_cmd: Option<String>,
+    ) -> AgentConfig {
+        let (bundle, _, _, _) = generate_test_pki();
+        let encoded = STANDARD.encode(serde_json::to_vec(&bundle).unwrap());
+        AgentConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            node_cert: Some(encoded),
+            ca_cert: None,
+            server_cert: None,
+            server_key: None,
+            raddy_bin: fake_raddy,
+            config_path: cfg_path,
+            managed_dir: "managed".to_owned(),
+            metrics_url: "http://127.0.0.1:1".to_owned(),
+            raddy_pid_file: None,
+            reload_cmd,
+        }
+    }
 
     fn generate_test_pki() -> (NodeCertBundle, String, String, String) {
         let mut ca_params = CertificateParams::new(vec![]).unwrap();
@@ -379,5 +440,507 @@ mod tests {
         assert!(!resp.ok);
         assert!(resp.rolled_back);
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "GOOD_DRY");
+    }
+
+    #[tokio::test]
+    async fn subprocess_env_is_cleared_for_validate_and_version() {
+        // Cargo always populates CARGO_PKG_NAME in the test process environment.
+        assert!(
+            std::env::var("CARGO_PKG_NAME").is_ok(),
+            "parent test process should have CARGO_PKG_NAME set"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("Raddyfile");
+        let fake_raddy = tmp.path().join("fake-raddy-env.sh");
+        write_executable_script(
+            &fake_raddy,
+            &format!(
+                "#!/bin/sh\n\
+                if [ -n \"$CARGO_PKG_NAME\" ] || [ -n \"$HOME\" ]; then\n\
+                    echo \"LEAKED_ENV\" >&2\n\
+                    exit 1\n\
+                fi\n\
+                if [ \"$PATH\" != \"{SAFE_SUBPROCESS_PATH}\" ]; then\n\
+                    echo \"BAD_PATH=$PATH\" >&2\n\
+                    exit 1\n\
+                fi\n\
+                if [ \"$1\" = \"--version\" ]; then\n\
+                    echo \"raddy 0.6.0-isolated\"\n\
+                    exit 0\n\
+                fi\n\
+                env\n"
+            ),
+        );
+
+        let cfg = test_agent_config(fake_raddy, cfg_path, Some("true".to_owned()));
+        let telemetry = TelemetryCollector::new();
+        let deploy = DeployManager::new();
+
+        let ver = TelemetryCollector::detect_raddy_version(&cfg).await;
+        assert_eq!(ver.as_deref(), Some("raddy 0.6.0-isolated"));
+
+        let resp = deploy
+            .deploy(
+                &cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-env".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: ":8080 { respond ok }\n".to_owned(),
+                    files: vec![],
+                    dry_run: true,
+                },
+            )
+            .await;
+        assert!(resp.ok, "validate failed: {:?}", resp.error);
+        assert!(!resp.stdout.contains("CARGO_PKG_NAME"));
+        assert!(!resp.stderr.contains("LEAKED_ENV"));
+        assert!(
+            resp.stdout
+                .lines()
+                .any(|line| line == format!("PATH={SAFE_SUBPROCESS_PATH}"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn secret_files_and_staging_dir_use_strict_permissions_and_atomic_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("Raddyfile");
+        std::fs::write(&cfg_path, "initial\n").unwrap();
+
+        let fake_raddy = tmp.path().join("fake-raddy-perms.sh");
+        write_executable_script(
+            &fake_raddy,
+            "#!/bin/sh\n\
+            if [ \"$1\" = \"--version\" ]; then echo \"raddy 0.6.0\"; exit 0; fi\n\
+            stage_dir=$(dirname \"$3\")\n\
+            dir_mode=$(ls -ld \"$stage_dir\" | awk '{print $1}')\n\
+            case \"$dir_mode\" in drwx------*) ;; *) echo \"bad stage dir mode: $dir_mode\" >&2; exit 1 ;; esac\n\
+            key_mode=$(ls -l \"$stage_dir/managed/certs/site.key\" | awk '{print $1}')\n\
+            case \"$key_mode\" in -rw-------*) ;; *) echo \"bad key mode: $key_mode\" >&2; exit 1 ;; esac\n",
+        );
+
+        let cfg = test_agent_config(fake_raddy, cfg_path.clone(), Some("true".to_owned()));
+        let telemetry = TelemetryCollector::new();
+        let deploy = DeployManager::new();
+
+        let resp = deploy
+            .deploy(
+                &cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-perms-1".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: "v1\n".to_owned(),
+                    files: vec![
+                        ManagedFilePayload {
+                            rel_path: "certs/site.key".to_owned(),
+                            content: "PRIVATE-KEY-V1".to_owned(),
+                            is_secret: true,
+                        },
+                        ManagedFilePayload {
+                            rel_path: "certs/site.crt".to_owned(),
+                            content: "CERT-V1".to_owned(),
+                            is_secret: false,
+                        },
+                    ],
+                    dry_run: false,
+                },
+            )
+            .await;
+        assert!(resp.ok, "deploy v1 failed: {:?}", resp.error);
+
+        let key_path = tmp.path().join("managed/certs/site.key");
+        let crt_path = tmp.path().join("managed/certs/site.crt");
+        assert_eq!(
+            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(crt_path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        // Staging dir must be cleaned up synchronously before deploy() returns.
+        let leftover_stage = std::fs::read_dir(tmp.path()).unwrap().flatten().any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".raddy-agent-stage-")
+        });
+        assert!(!leftover_stage, "staging directory must be cleaned up");
+
+        // Trigger rollback on v2 and verify secret file is restored atomically with 0o600.
+        let fail_cfg = AgentConfig {
+            reload_cmd: Some("false".to_owned()),
+            ..cfg
+        };
+        let resp2 = deploy
+            .deploy(
+                &fail_cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-perms-2".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: "v2\n".to_owned(),
+                    files: vec![ManagedFilePayload {
+                        rel_path: "certs/site.key".to_owned(),
+                        content: "PRIVATE-KEY-V2".to_owned(),
+                        is_secret: true,
+                    }],
+                    dry_run: false,
+                },
+            )
+            .await;
+        assert!(!resp2.ok);
+        assert!(resp2.rolled_back);
+        assert_eq!(
+            std::fs::read_to_string(&key_path).unwrap(),
+            "PRIVATE-KEY-V1"
+        );
+        assert_eq!(
+            std::fs::metadata(key_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(cfg_path).unwrap(), "v1\n");
+    }
+
+    #[tokio::test]
+    async fn swap_failure_rolls_back_partial_files_and_reports_errors_honestly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("Raddyfile");
+        let managed_dir = tmp.path().join("managed");
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        std::fs::write(&cfg_path, "OLD_CFG\n").unwrap();
+        std::fs::write(managed_dir.join("a.txt"), "OLD_A").unwrap();
+
+        // During `validate`, create a directory at live `managed/blocker.txt` so swapping
+        // `a.txt` succeeds first, then swapping `blocker.txt` fails with EISDIR (even as root!).
+        let blocker_dir = managed_dir.join("blocker.txt");
+        let fake_raddy = tmp.path().join("fake-raddy-swap-fail.sh");
+        write_executable_script(
+            &fake_raddy,
+            &format!(
+                "#!/bin/sh\n\
+                mkdir -p \"{}\"\n",
+                blocker_dir.display()
+            ),
+        );
+
+        let cfg = test_agent_config(fake_raddy, cfg_path.clone(), Some("true".to_owned()));
+        let telemetry = TelemetryCollector::new();
+        let deploy = DeployManager::new();
+
+        let resp = deploy
+            .deploy(
+                &cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-swap-fail".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: "NEW_CFG\n".to_owned(),
+                    files: vec![
+                        ManagedFilePayload {
+                            rel_path: "a.txt".to_owned(),
+                            content: "NEW_A".to_owned(),
+                            is_secret: false,
+                        },
+                        ManagedFilePayload {
+                            rel_path: "blocker.txt".to_owned(),
+                            content: "BLOCKED".to_owned(),
+                            is_secret: false,
+                        },
+                    ],
+                    dry_run: false,
+                },
+            )
+            .await;
+
+        assert!(!resp.ok);
+        assert_eq!(resp.stage, "swap");
+        // `a.txt` was mutated during swap and MUST be rolled back to OLD_A!
+        assert_eq!(
+            std::fs::read_to_string(managed_dir.join("a.txt")).unwrap(),
+            "OLD_A"
+        );
+        assert_eq!(std::fs::read_to_string(cfg_path).unwrap(), "OLD_CFG\n");
+        // Removing directory `blocker.txt` with remove_file fails, so rollback reports honestly.
+        assert!(!resp.rolled_back);
+        assert!(
+            resp.error
+                .as_deref()
+                .is_some_and(|e| e.contains("rollback failed"))
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_removes_newly_created_config_when_no_previous_config_existed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("Raddyfile");
+        assert!(!cfg_path.exists());
+
+        let fake_raddy = tmp.path().join("fake-raddy-ok.sh");
+        write_executable_script(&fake_raddy, "#!/bin/sh\nexit 0\n");
+
+        let cfg = test_agent_config(fake_raddy, cfg_path.clone(), Some("false".to_owned()));
+        let telemetry = TelemetryCollector::new();
+        let deploy = DeployManager::new();
+
+        let resp = deploy
+            .deploy(
+                &cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-fresh-fail".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: "BRAND_NEW_CFG\n".to_owned(),
+                    files: vec![ManagedFilePayload {
+                        rel_path: "new.txt".to_owned(),
+                        content: "NEW_FILE".to_owned(),
+                        is_secret: false,
+                    }],
+                    dry_run: false,
+                },
+            )
+            .await;
+
+        assert!(!resp.ok);
+        assert_eq!(resp.stage, "reload");
+        assert!(resp.rolled_back);
+        assert!(
+            !cfg_path.exists(),
+            "newly created config_path must be removed on rollback when prev_config is None"
+        );
+        assert!(
+            !tmp.path().join("managed/new.txt").exists(),
+            "newly created managed file must be removed on rollback"
+        );
+        assert!(resp.active_config_sha256.is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_format_extension_mismatch_at_validate_and_accepts_matching_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raddyfile_path = tmp.path().join("Raddyfile");
+        let json_path = tmp.path().join("raddy.json");
+        let fake_raddy = tmp.path().join("fake-raddy-json.sh");
+        write_executable_script(
+            &fake_raddy,
+            "#!/bin/sh\n\
+            base=$(basename \"$3\")\n\
+            if [ \"$base\" != \"raddy.json\" ]; then echo \"unexpected staged name: $base\" >&2; exit 1; fi\n",
+        );
+
+        let telemetry = TelemetryCollector::new();
+        let deploy = DeployManager::new();
+
+        // 1. format="json" against Raddyfile must be rejected at validate (both dry-run and live).
+        let rf_cfg = test_agent_config(
+            fake_raddy.clone(),
+            raddyfile_path.clone(),
+            Some("true".to_owned()),
+        );
+        for dry_run in [true, false] {
+            let resp = deploy
+                .deploy(
+                    &rf_cfg,
+                    &telemetry,
+                    DeployRequest {
+                        revision_id: Some("rev-json-mismatch".to_owned()),
+                        format: "json".to_owned(),
+                        content: "{}".to_owned(),
+                        files: vec![],
+                        dry_run,
+                    },
+                )
+                .await;
+            assert!(!resp.ok);
+            assert_eq!(resp.stage, "validate");
+            assert_eq!(resp.dry_run, dry_run);
+            assert!(
+                resp.error.as_deref().is_some_and(|e| e.contains(".json")),
+                "expected clear .json diagnostic, got {:?}",
+                resp.error
+            );
+            assert!(!raddyfile_path.exists());
+        }
+
+        // 2. format="caddyfile" against raddy.json must be rejected at validate.
+        let json_cfg = test_agent_config(fake_raddy, json_path.clone(), Some("true".to_owned()));
+        let resp = deploy
+            .deploy(
+                &json_cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-cf-mismatch".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: ":8080 { respond ok }\n".to_owned(),
+                    files: vec![],
+                    dry_run: true,
+                },
+            )
+            .await;
+        assert!(!resp.ok);
+        assert_eq!(resp.stage, "validate");
+        assert!(
+            resp.error
+                .as_deref()
+                .is_some_and(|e| e.contains("caddyfile"))
+        );
+
+        // 3. format="json" against raddy.json stages as raddy.json and succeeds.
+        let ok_resp = deploy
+            .deploy(
+                &json_cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-json-ok".to_owned()),
+                    format: "json".to_owned(),
+                    content: "{\"apps\":{}}".to_owned(),
+                    files: vec![],
+                    dry_run: false,
+                },
+            )
+            .await;
+        assert!(
+            ok_resp.ok,
+            "matching json deploy failed: {:?}",
+            ok_resp.error
+        );
+        assert_eq!(std::fs::read_to_string(json_path).unwrap(), "{\"apps\":{}}");
+    }
+
+    #[tokio::test]
+    async fn telemetry_caches_raddy_version_and_refreshes_host_metrics_in_background() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("Raddyfile");
+        let counter_path = tmp.path().join("version-calls.txt");
+        let fake_raddy = tmp.path().join("fake-raddy-counter.sh");
+        write_executable_script(
+            &fake_raddy,
+            &format!(
+                "#!/bin/sh\n\
+                f=\"{}\"\n\
+                if [ -f \"$f\" ]; then n=$(cat \"$f\"); else n=0; fi\n\
+                n=$((n + 1))\n\
+                printf '%s' \"$n\" > \"$f\"\n\
+                echo \"raddy 0.6.0-call-$n\"\n",
+                counter_path.display()
+            ),
+        );
+
+        let cfg = test_agent_config(fake_raddy, cfg_path, Some("true".to_owned()));
+        let telemetry =
+            TelemetryCollector::with_intervals(Duration::from_secs(60), Duration::from_millis(50));
+
+        // Initial startup refresh populates host metrics immediately.
+        let initial_host = telemetry.host_metrics().await;
+        assert!(initial_host.memory_total_bytes > 0);
+
+        // First call executes `raddy --version`; second call hits cache without spawning.
+        assert_eq!(
+            telemetry.raddy_version(&cfg).await.as_deref(),
+            Some("raddy 0.6.0-call-1")
+        );
+        assert_eq!(
+            telemetry.raddy_version(&cfg).await.as_deref(),
+            Some("raddy 0.6.0-call-1")
+        );
+        assert_eq!(std::fs::read_to_string(&counter_path).unwrap(), "1");
+
+        // Invalidation forces fresh detection on next call.
+        telemetry.invalidate_version_cache().await;
+        assert_eq!(
+            telemetry.raddy_version(&cfg).await.as_deref(),
+            Some("raddy 0.6.0-call-2")
+        );
+        assert_eq!(std::fs::read_to_string(counter_path).unwrap(), "2");
+
+        // Short TTL expires automatically and refreshes.
+        let short_ttl = TelemetryCollector::with_intervals(
+            Duration::from_millis(25),
+            Duration::from_millis(40),
+        );
+        assert_eq!(
+            short_ttl.raddy_version(&cfg).await.as_deref(),
+            Some("raddy 0.6.0-call-3")
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(
+            short_ttl.raddy_version(&cfg).await.as_deref(),
+            Some("raddy 0.6.0-call-4")
+        );
+
+        // Background task keeps serving valid host metrics without blocking.
+        let refreshed_host = short_ttl.host_metrics().await;
+        assert!(refreshed_host.memory_total_bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn pid_guard_rejects_unsafe_pids_before_kill() {
+        let own_pid = std::process::id();
+        for bad in ["", "   ", "-1", "0", "1", "abc"] {
+            assert!(parse_safe_pid(bad).is_err(), "must reject {bad:?}");
+        }
+        assert!(
+            parse_safe_pid(&own_pid.to_string()).is_err(),
+            "must reject own PID"
+        );
+        let safe_pid = if own_pid == 42_424 { 42_425 } else { 42_424 };
+        assert_eq!(parse_safe_pid(&format!(" {safe_pid}\n")).unwrap(), safe_pid);
+
+        // End-to-end trigger_reload with PID 0 in PID file must fail before invoking kill.
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("raddy.pid");
+        std::fs::write(&pid_file, "0\n").unwrap();
+        let mut cfg =
+            test_agent_config(tmp.path().join("raddy"), tmp.path().join("Raddyfile"), None);
+        cfg.raddy_pid_file = Some(pid_file);
+        let err = trigger_reload(&cfg).await.unwrap_err();
+        assert!(format!("{err:#}").contains("unsafe PID 0"));
+    }
+
+    #[tokio::test]
+    async fn router_accepts_deploy_payload_over_2_mib() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("Raddyfile");
+        let fake_raddy = tmp.path().join("fake-raddy-large.sh");
+        write_executable_script(&fake_raddy, "#!/bin/sh\nexit 0\n");
+
+        let cfg = test_agent_config(fake_raddy, cfg_path, Some("true".to_owned()));
+        let state = Arc::new(AppState {
+            config: cfg,
+            telemetry: TelemetryCollector::new(),
+            deploy: DeployManager::new(),
+        });
+        let mut app = api::router(state);
+
+        let large_req = DeployRequest {
+            revision_id: Some("rev-large".to_owned()),
+            format: "caddyfile".to_owned(),
+            content: ":8080 { respond ok }\n".to_owned(),
+            files: vec![ManagedFilePayload {
+                rel_path: "lists/large.txt".to_owned(),
+                content: "a".repeat(2_500_000),
+                is_secret: false,
+            }],
+            dry_run: true,
+        };
+        let body = serde_json::to_vec(&large_req).unwrap();
+        assert!(body.len() > 2 * 1024 * 1024);
+
+        let resp = app
+            .call(
+                Request::post("/v1/deploy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

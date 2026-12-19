@@ -7,7 +7,7 @@ Lightweight TLS 1.3 mTLS node agent for centralized management of [Raddy](https:
 - Runs alongside `raddy` on each proxy node and listens on `AGENT_LISTEN` (default `0.0.0.0:2222`) using mandatory **TLS 1.3 mutual TLS**.
 - Only accepts requests presenting a client certificate signed by the Panel Root CA inside `NODE_CERT`.
 - Stores **zero** knowledge of the panel's IP, domain, or CA private key.
-- Validates every staged configuration (`Raddyfile` or `raddy.json` + relative managed files) with `raddy validate` before touching live files, swaps atomically, reloads via `SIGUSR1`, and automatically rolls back if Raddy rejects the reload.
+- Validates every staged configuration (`Raddyfile` or `raddy.json` + relative managed files) inside a private `0700` staging directory via isolated `raddy validate` before touching live files, swaps atomically (`0600` for secret files/keys without TOCTOU), reloads via `SIGUSR1`, and automatically rolls back if swap fails or Raddy rejects the reload.
 
 ## Quick start (bare-metal systemd)
 
@@ -21,7 +21,7 @@ RADDY_CONFIG_PATH=/etc/raddy/Raddyfile
 RADDY_METRICS_URL=http://127.0.0.1:9100
 ```
 
-Install the systemd unit from `deploy/raddy-agent.service`:
+Install the hardened systemd unit from `deploy/raddy-agent.service` (uses `ProtectSystem=strict`, `ReadWritePaths=/etc/raddy`, `PrivateTmp=true`, `NoNewPrivileges=true`, and `UMask=0027`; ensure the agent runs with permission to write `/etc/raddy` and signal `SIGUSR1` to `raddy`):
 
 ```sh
 sudo cp deploy/raddy-agent.service /etc/systemd/system/raddy-agent.service
@@ -31,8 +31,8 @@ sudo systemctl enable --now raddy-agent
 
 ## API (`/v1/*`, mTLS required)
 
-- `GET /v1/health` — agent/Raddy versions, `/healthz` status, active config SHA-256.
-- `GET /v1/metrics` — local Raddy `/metrics?format=json` + host CPU/RAM/load/uptime.
+- `GET /v1/health` — agent/Raddy versions (cached 60s, invalidated on deploy/reload), `/healthz` status, active config SHA-256.
+- `GET /v1/metrics` — local Raddy `/metrics?format=json` + background-sampled host CPU/RAM/load/uptime.
 - `GET /v1/config` — active config content + SHA-256 (for import & drift checks).
 - `POST /v1/deploy` — staged `raddy validate` (supports `dry_run: true`), atomic swap, `SIGUSR1` reload, and automatic rollback.
 - `POST /v1/reload` — trigger `SIGUSR1` reload and verify health.

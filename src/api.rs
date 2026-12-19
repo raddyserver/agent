@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     routing::{get, post},
 };
@@ -23,6 +23,9 @@ pub struct AppState {
     pub deploy: DeployManager,
 }
 
+/// Match raddy-panel's 10 MiB request body limit so multi-file/cert deploys > 2 MiB succeed.
+pub const MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/v1/health", get(health))
@@ -30,13 +33,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/config", get(read_config))
         .route("/v1/deploy", post(deploy))
         .route("/v1/reload", post(reload))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
     let (raddy_healthy, raddy_version, active_config_sha256) = tokio::join!(
         state.telemetry.check_raddy_healthz(&state.config),
-        TelemetryCollector::detect_raddy_version(&state.config),
+        state.telemetry.raddy_version(&state.config),
         sha256_file(&state.config.config_path),
     );
     Json(HealthResponse {
