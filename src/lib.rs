@@ -151,8 +151,14 @@ mod tests {
     use super::*;
     use crate::{
         config::NodeCertBundle,
-        deploy::{SAFE_SUBPROCESS_PATH, parse_safe_pid, trigger_reload, validate_rel_path},
-        types::{DeployRequest, ManagedFilePayload},
+        deploy::{
+            MIN_FREE_DISK_HEADROOM_BYTES, SAFE_SUBPROCESS_PATH, TargetOwner,
+            check_disk_space_budget, parse_safe_pid, select_target_owner, trigger_reload,
+            validate_managed_file_set, validate_rel_path,
+        },
+        types::{
+            DeployRequest, DeployResponse, HealthResponse, ManagedFilePayload, ReloadResponse,
+        },
     };
 
     fn write_executable_script(path: &Path, body: &str) {
@@ -181,7 +187,8 @@ mod tests {
             raddy_bin: fake_raddy,
             config_path: cfg_path,
             managed_dir: "managed".to_owned(),
-            metrics_url: "http://127.0.0.1:1".to_owned(),
+            metrics_url: "off".to_owned(),
+            runtime_metrics_socket: PathBuf::new(),
             raddy_pid_file: None,
             reload_cmd,
         }
@@ -334,7 +341,8 @@ mod tests {
             raddy_bin: fake_raddy,
             config_path: cfg_path.clone(),
             managed_dir: "managed".to_owned(),
-            metrics_url: "http://127.0.0.1:1".to_owned(),
+            metrics_url: "off".to_owned(),
+            runtime_metrics_socket: PathBuf::new(),
             raddy_pid_file: None,
             reload_cmd: Some("true".to_owned()),
         };
@@ -620,16 +628,15 @@ mod tests {
         std::fs::write(&cfg_path, "OLD_CFG\n").unwrap();
         std::fs::write(managed_dir.join("a.txt"), "OLD_A").unwrap();
 
-        // During `validate`, create a directory at live `managed/blocker.txt` so swapping
-        // `a.txt` succeeds first, then swapping `blocker.txt` fails with EISDIR (even as root!).
-        let blocker_dir = managed_dir.join("blocker.txt");
+        // During `validate`, replace live `cfg_path` with a directory so `managed/` swaps first,
+        // then atomically replacing `cfg_path` fails with EISDIR (even as root!).
         let fake_raddy = tmp.path().join("fake-raddy-swap-fail.sh");
         write_executable_script(
             &fake_raddy,
             &format!(
                 "#!/bin/sh\n\
-                mkdir -p \"{}\"\n",
-                blocker_dir.display()
+                rm -f \"{0}\" && mkdir -p \"{0}\"\n",
+                cfg_path.display()
             ),
         );
 
@@ -645,18 +652,11 @@ mod tests {
                     revision_id: Some("rev-swap-fail".to_owned()),
                     format: "caddyfile".to_owned(),
                     content: "NEW_CFG\n".to_owned(),
-                    files: vec![
-                        ManagedFilePayload {
-                            rel_path: "a.txt".to_owned(),
-                            content: "NEW_A".to_owned(),
-                            is_secret: false,
-                        },
-                        ManagedFilePayload {
-                            rel_path: "blocker.txt".to_owned(),
-                            content: "BLOCKED".to_owned(),
-                            is_secret: false,
-                        },
-                    ],
+                    files: vec![ManagedFilePayload {
+                        rel_path: "a.txt".to_owned(),
+                        content: "NEW_A".to_owned(),
+                        is_secret: false,
+                    }],
                     dry_run: false,
                 },
             )
@@ -664,13 +664,13 @@ mod tests {
 
         assert!(!resp.ok);
         assert_eq!(resp.stage, "swap");
-        // `a.txt` was mutated during swap and MUST be rolled back to OLD_A!
+        // `managed/a.txt` was swapped to NEW_A and MUST be rolled back atomically to OLD_A!
         assert_eq!(
             std::fs::read_to_string(managed_dir.join("a.txt")).unwrap(),
             "OLD_A"
         );
-        assert_eq!(std::fs::read_to_string(cfg_path).unwrap(), "OLD_CFG\n");
-        // Removing directory `blocker.txt` with remove_file fails, so rollback reports honestly.
+        assert!(cfg_path.is_dir());
+        // Restoring `cfg_path` over directory `cfg_path` fails with EISDIR, so rollback reports honestly.
         assert!(!resp.rolled_back);
         assert!(
             resp.error
@@ -1085,5 +1085,754 @@ mod tests {
 
         server.abort();
         let _ = big_server.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detached_and_renamed_managed_files_and_secrets_are_purged_and_restored_on_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("Raddyfile");
+        let fake_raddy = tmp.path().join("fake-raddy-clean-slate.sh");
+        // Also verify `raddy validate` runs against clean-slate staging (old detached files are absent).
+        write_executable_script(
+            &fake_raddy,
+            "#!/bin/sh\n\
+            stage_dir=$(dirname \"$3\")\n\
+            if grep -q 'REQUIRE_NO_OLD_KEY' \"$3\" && [ -e \"$stage_dir/managed/certs/old.key\" ]; then\n\
+                echo 'stale old.key leaked into clean-slate stage_dir!' >&2\n\
+                exit 1\n\
+            fi\n\
+            exit 0\n",
+        );
+
+        let cfg = test_agent_config(fake_raddy, cfg_path.clone(), Some("true".to_owned()));
+        let telemetry = TelemetryCollector::new();
+        let deploy = DeployManager::new();
+
+        // Revision 1: deploy secret `certs/old.key`, cert `certs/old.crt`, and `lists/cidrs.txt`.
+        let rev1 = deploy
+            .deploy(
+                &cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-1".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: ":8443 { respond v1 }\n".to_owned(),
+                    files: vec![
+                        ManagedFilePayload {
+                            rel_path: "certs/old.key".to_owned(),
+                            content: "REVOKED-SECRET-KEY-MATERIAL".to_owned(),
+                            is_secret: true,
+                        },
+                        ManagedFilePayload {
+                            rel_path: "certs/old.crt".to_owned(),
+                            content: "OLD-CERT".to_owned(),
+                            is_secret: false,
+                        },
+                        ManagedFilePayload {
+                            rel_path: "lists/cidrs.txt".to_owned(),
+                            content: "10.0.0.0/8\n".to_owned(),
+                            is_secret: false,
+                        },
+                    ],
+                    dry_run: false,
+                },
+            )
+            .await;
+        assert!(rev1.ok, "rev1 failed: {:?}", rev1.error);
+        let old_key = tmp.path().join("managed/certs/old.key");
+        let old_crt = tmp.path().join("managed/certs/old.crt");
+        let old_list = tmp.path().join("managed/lists/cidrs.txt");
+        let new_crt = tmp.path().join("managed/certs/new.crt");
+        assert!(old_key.exists());
+        assert!(old_crt.exists());
+        assert!(old_list.exists());
+
+        // Revision 2a (reload fails): detaches old.key & cidrs.txt, renames old.crt -> new.crt.
+        // Because reload fails, rollback MUST restore all detached files (including 0600 old.key)
+        // and remove new.crt!
+        let fail_cfg = AgentConfig {
+            reload_cmd: Some("false".to_owned()),
+            ..cfg.clone()
+        };
+        let rev2_fail = deploy
+            .deploy(
+                &fail_cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-2-fail".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: "# REQUIRE_NO_OLD_KEY\n:8443 { respond v2 }\n".to_owned(),
+                    files: vec![ManagedFilePayload {
+                        rel_path: "certs/new.crt".to_owned(),
+                        content: "NEW-CERT".to_owned(),
+                        is_secret: false,
+                    }],
+                    dry_run: false,
+                },
+            )
+            .await;
+        assert!(!rev2_fail.ok);
+        assert!(rev2_fail.rolled_back);
+        assert_eq!(
+            std::fs::read_to_string(&old_key).unwrap(),
+            "REVOKED-SECRET-KEY-MATERIAL"
+        );
+        assert_eq!(
+            std::fs::metadata(&old_key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read_to_string(&old_crt).unwrap(), "OLD-CERT");
+        assert_eq!(std::fs::read_to_string(&old_list).unwrap(), "10.0.0.0/8\n");
+        assert!(
+            !new_crt.exists(),
+            "rejected new.crt must not remain after rollback"
+        );
+
+        // Revision 2b (reload succeeds): detached old.key, old.crt, and cidrs.txt MUST be purged!
+        let rev2_ok = deploy
+            .deploy(
+                &cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-2-ok".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: "# REQUIRE_NO_OLD_KEY\n:8443 { respond v2 }\n".to_owned(),
+                    files: vec![ManagedFilePayload {
+                        rel_path: "certs/new.crt".to_owned(),
+                        content: "NEW-CERT".to_owned(),
+                        is_secret: false,
+                    }],
+                    dry_run: false,
+                },
+            )
+            .await;
+        assert!(rev2_ok.ok, "rev2_ok failed: {:?}", rev2_ok.error);
+        assert!(
+            !old_key.exists(),
+            "detached TLS private key must be unlinked"
+        );
+        assert!(!old_crt.exists(), "renamed old cert must be unlinked");
+        assert!(!old_list.exists(), "detached list file must be unlinked");
+        assert_eq!(std::fs::read_to_string(&new_crt).unwrap(), "NEW-CERT");
+
+        // Revision 3: empty `files: []` purges remaining managed files cleanly too.
+        let rev3_empty = deploy
+            .deploy(
+                &cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-3-empty".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: ":8080 { respond plain }\n".to_owned(),
+                    files: vec![],
+                    dry_run: false,
+                },
+            )
+            .await;
+        assert!(rev3_empty.ok, "rev3_empty failed: {:?}", rev3_empty.error);
+        assert!(
+            !new_crt.exists(),
+            "detaching all files must purge managed dir"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn enabled_unreachable_or_erroring_metrics_fail_verify_reload_and_auto_rollback() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::UnixListener,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("Raddyfile");
+        let managed_dir = tmp.path().join("managed");
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        std::fs::write(&cfg_path, "INITIAL_LIVE_CFG\n").unwrap();
+        std::fs::write(managed_dir.join("keep.txt"), "INITIAL_FILE").unwrap();
+
+        let fake_raddy = tmp.path().join("fake-raddy-verify.sh");
+        write_executable_script(&fake_raddy, "#!/bin/sh\nexit 0\n");
+
+        let telemetry = TelemetryCollector::new();
+        let deploy = DeployManager::new();
+
+        // 1. Metrics enabled (`unix/metrics.sock`), but neither primary nor fallback socket exists:
+        //    `verify_reload` MUST return Err and trigger automatic rollback!
+        let mut unreachable_cfg = test_agent_config(
+            fake_raddy.clone(),
+            cfg_path.clone(),
+            Some("true".to_owned()),
+        );
+        unreachable_cfg.metrics_url = "unix/metrics.sock".to_owned();
+        unreachable_cfg.runtime_metrics_socket = tmp.path().join("nonexistent-run.sock");
+
+        let resp_unreach = deploy
+            .deploy(
+                &unreachable_cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-unreach".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: "UNVERIFIED_CFG\n".to_owned(),
+                    files: vec![ManagedFilePayload {
+                        rel_path: "new.txt".to_owned(),
+                        content: "SHOULD_ROLLBACK".to_owned(),
+                        is_secret: false,
+                    }],
+                    dry_run: false,
+                },
+            )
+            .await;
+        assert!(!resp_unreach.ok);
+        assert_eq!(resp_unreach.stage, "reload");
+        assert!(resp_unreach.rolled_back);
+        assert!(
+            resp_unreach
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("unreachable")),
+            "expected unreachable metrics diagnostic, got {:?}",
+            resp_unreach.error
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "INITIAL_LIVE_CFG\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(managed_dir.join("keep.txt")).unwrap(),
+            "INITIAL_FILE"
+        );
+        assert!(!managed_dir.join("new.txt").exists());
+
+        // 2. Live Unix metrics socket where reload increments `reloads.error` -> fails & rolls back!
+        let sock_path = tmp.path().join("metrics.sock");
+        let reloads_ok = Arc::new(AtomicU64::new(3));
+        let reloads_err = Arc::new(AtomicU64::new(0));
+        let ok_srv = Arc::clone(&reloads_ok);
+        let err_srv = Arc::clone(&reloads_err);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ok_c = Arc::clone(&ok_srv);
+                let err_c = Arc::clone(&err_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let line = req.lines().next().unwrap_or("");
+                    let (status, ctype, body) = if line.starts_with("GET /metrics?format=json ") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                "{{\"version\":\"0.6.0-rc.13\",\"reloads\":{{\"ok\":{},\"error\":{}}}}}",
+                                ok_c.load(Ordering::SeqCst),
+                                err_c.load(Ordering::SeqCst)
+                            ),
+                        )
+                    } else {
+                        ("200 OK", "text/plain", "ok\n".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Use a reload script that signals a watcher task to increment reloads.error or reloads.ok.
+        let reload_marker = tmp.path().join("reload-signal.txt");
+        let reload_script = tmp.path().join("do-reload.sh");
+        write_executable_script(
+            &reload_script,
+            &format!("#!/bin/sh\nprintf '1' >> \"{}\"\n", reload_marker.display()),
+        );
+
+        let err_for_hook = Arc::clone(&reloads_err);
+        let marker_for_err = reload_marker.clone();
+        let watcher_err = tokio::spawn(async move {
+            loop {
+                if marker_for_err.exists() {
+                    err_for_hook.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        let mut live_cfg = test_agent_config(
+            fake_raddy,
+            cfg_path.clone(),
+            Some(reload_script.display().to_string()),
+        );
+        live_cfg.metrics_url = "unix/metrics.sock".to_owned();
+
+        let resp_err_metric = deploy
+            .deploy(
+                &live_cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-reload-err".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: "REJECTED_AT_RELOAD\n".to_owned(),
+                    files: vec![],
+                    dry_run: false,
+                },
+            )
+            .await;
+        watcher_err.await.unwrap();
+        assert!(!resp_err_metric.ok);
+        assert_eq!(resp_err_metric.stage, "reload");
+        assert!(resp_err_metric.rolled_back);
+        assert!(
+            resp_err_metric
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("reloads.error")),
+            "expected reloads.error diagnostic, got {:?}",
+            resp_err_metric.error
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "INITIAL_LIVE_CFG\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(managed_dir.join("keep.txt")).unwrap(),
+            "INITIAL_FILE"
+        );
+
+        // 3. Now simulate a clean reload (`reloads.ok` increments, `/healthz` 200 OK) -> succeeds!
+        let _ = std::fs::remove_file(&reload_marker);
+        let ok_for_hook = Arc::clone(&reloads_ok);
+        let marker_for_ok = reload_marker.clone();
+        let watcher_ok = tokio::spawn(async move {
+            loop {
+                if marker_for_ok.exists() {
+                    ok_for_hook.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+
+        let resp_good = deploy
+            .deploy(
+                &live_cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-reload-ok".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: "VERIFIED_NEW_CFG\n".to_owned(),
+                    files: vec![ManagedFilePayload {
+                        rel_path: "fresh.txt".to_owned(),
+                        content: "FRESH".to_owned(),
+                        is_secret: false,
+                    }],
+                    dry_run: false,
+                },
+            )
+            .await;
+        watcher_ok.await.unwrap();
+        assert!(
+            resp_good.ok,
+            "expected clean reload, got {:?}",
+            resp_good.error
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "VERIFIED_NEW_CFG\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(managed_dir.join("fresh.txt")).unwrap(),
+            "FRESH"
+        );
+        assert!(!managed_dir.join("keep.txt").exists());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_deploy_and_reload_return_409_conflict_without_racing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("Raddyfile");
+        std::fs::write(&cfg_path, "BASE_CFG\n").unwrap();
+
+        let entered = tmp.path().join("entered");
+        let gate = tmp.path().join("hold-gate");
+        std::fs::write(&gate, "hold").unwrap();
+
+        let fake_raddy = tmp.path().join("fake-raddy-slow.sh");
+        write_executable_script(
+            &fake_raddy,
+            &format!(
+                "#!/bin/sh\n\
+                touch \"{}\"\n\
+                while [ -f \"{}\" ]; do sleep 0.02; done\n\
+                exit 0\n",
+                entered.display(),
+                gate.display()
+            ),
+        );
+
+        let cfg = test_agent_config(fake_raddy, cfg_path.clone(), Some("true".to_owned()));
+        let state = Arc::new(AppState {
+            config: cfg,
+            telemetry: TelemetryCollector::new(),
+            deploy: DeployManager::new(),
+        });
+
+        let mut app1 = api::router(Arc::clone(&state));
+        let first_req = DeployRequest {
+            revision_id: Some("rev-in-flight".to_owned()),
+            format: "caddyfile".to_owned(),
+            content: "WINNER_CFG\n".to_owned(),
+            files: vec![],
+            dry_run: false,
+        };
+        let in_flight = tokio::spawn(async move {
+            app1.call(
+                Request::post("/v1/deploy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&first_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+
+        // Wait deterministically for deploy #1 to hold the deploy mutex inside `validate`.
+        while !entered.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut app2 = api::router(Arc::clone(&state));
+        let competing_req = DeployRequest {
+            revision_id: Some("rev-competing".to_owned()),
+            format: "caddyfile".to_owned(),
+            content: "RACING_CFG\n".to_owned(),
+            files: vec![],
+            dry_run: false,
+        };
+
+        // Concurrent `/v1/deploy` -> 409 Conflict JSON
+        let deploy_409 = app2
+            .call(
+                Request::post("/v1/deploy")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&competing_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deploy_409.status(), StatusCode::CONFLICT);
+        let body_bytes = axum::body::to_bytes(deploy_409.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let deploy_body: DeployResponse = serde_json::from_slice(&body_bytes).unwrap();
+        assert!(!deploy_body.ok);
+        assert_eq!(deploy_body.stage, "busy");
+
+        // Concurrent `/v1/validate` -> 409 Conflict JSON
+        let validate_409 = app2
+            .call(
+                Request::post("/v1/validate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&competing_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(validate_409.status(), StatusCode::CONFLICT);
+
+        // Concurrent `/v1/reload` -> 409 Conflict JSON
+        let reload_409 = app2
+            .call(Request::post("/v1/reload").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(reload_409.status(), StatusCode::CONFLICT);
+        let reload_bytes = axum::body::to_bytes(reload_409.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let reload_body: ReloadResponse = serde_json::from_slice(&reload_bytes).unwrap();
+        assert!(!reload_body.ok);
+        assert!(
+            reload_body
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("in progress"))
+        );
+
+        // Release deploy #1 and confirm it completes cleanly.
+        std::fs::remove_file(&gate).unwrap();
+        let winner_resp = in_flight.await.unwrap();
+        assert_eq!(winner_resp.status(), StatusCode::OK);
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "WINNER_CFG\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_metrics_socket_auto_discovers_runtime_fallback_and_prefers_live_raddy_version() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::UnixListener,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let etc_dir = tmp.path().join("etc-raddy");
+        let run_dir = tmp.path().join("run-raddy");
+        std::fs::create_dir_all(&etc_dir).unwrap();
+        std::fs::create_dir_all(&run_dir).unwrap();
+
+        let cfg_path = etc_dir.join("Raddyfile");
+        std::fs::write(&cfg_path, ":80 { respond ok }\n").unwrap();
+
+        // Bind live metrics listener ONLY at `run_dir/metrics.sock` (systemd RuntimeDirectory=raddy).
+        let run_sock = run_dir.join("metrics.sock");
+        let listener = UnixListener::bind(&run_sock).unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let Ok(n) = stream.read(&mut req_buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, ctype, body) = if first_line
+                        .starts_with("GET /metrics?format=json ")
+                    {
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"version":"0.6.0-rc.13","commit":"deadbeef1234","uptime_seconds":120,"reloads":{"ok":1,"error":0}}"#,
+                        )
+                    } else if first_line.starts_with("GET /healthz ") {
+                        ("200 OK", "text/plain", "ok\n")
+                    } else {
+                        ("404 Not Found", "text/plain", "not found\n")
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Fake `RADDY_BIN` reports older `0.6.0-rc.12` and records if `--version` was executed.
+        let bin_called = tmp.path().join("bin-version-called");
+        let fake_raddy = tmp.path().join("fake-raddy-skewed.sh");
+        write_executable_script(
+            &fake_raddy,
+            &format!(
+                "#!/bin/sh\n\
+                if [ \"$1\" = \"--version\" ]; then\n\
+                    touch \"{}\"\n\
+                    echo \"raddy 0.6.0-rc.12\"\n\
+                    exit 0\n\
+                fi\n\
+                exit 0\n",
+                bin_called.display()
+            ),
+        );
+
+        let mut cfg = test_agent_config(fake_raddy, cfg_path, Some("true".to_owned()));
+        cfg.metrics_url = "unix/metrics.sock".to_owned();
+        cfg.runtime_metrics_socket = run_sock.clone();
+
+        let telemetry = TelemetryCollector::new();
+
+        // 1. Auto-discovers `run_dir/metrics.sock` when `etc_dir/metrics.sock` does not exist!
+        assert!(telemetry.check_raddy_healthz(&cfg).await);
+        let collected = telemetry.collect(&cfg).await;
+        assert!(collected.raddy_healthy);
+        assert_eq!(
+            collected.raddy_version.as_deref(),
+            Some("raddy 0.6.0-rc.13"),
+            "must prefer live /metrics JSON version over RADDY_BIN --version"
+        );
+        assert!(
+            !bin_called.exists(),
+            "RADDY_BIN --version must not be spawned when live /metrics provides version"
+        );
+
+        // 2. Even if a stale (ECONNREFUSED) `etc_dir/metrics.sock` leftover file exists on disk,
+        //    auto-discovery falls back to `run_dir/metrics.sock`!
+        let stale_sock = etc_dir.join("metrics.sock");
+        {
+            let stale_listener = UnixListener::bind(&stale_sock).unwrap();
+            drop(stale_listener);
+        }
+        assert!(stale_sock.exists());
+        assert!(telemetry.check_raddy_healthz(&cfg).await);
+        assert_eq!(
+            TelemetryCollector::detect_raddy_version(&cfg)
+                .await
+                .as_deref(),
+            Some("raddy 0.6.0-rc.13")
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn status_validate_body_limit_owner_selection_and_disk_budget_guards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("Raddyfile");
+        let fake_raddy = tmp.path().join("fake-raddy-guards.sh");
+        write_executable_script(
+            &fake_raddy,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"raddy 0.6.0-rc.13\"; exit 0; fi\nexit 0\n",
+        );
+
+        let cfg = test_agent_config(fake_raddy, cfg_path.clone(), Some("true".to_owned()));
+        let state = Arc::new(AppState {
+            config: cfg,
+            telemetry: TelemetryCollector::new(),
+            deploy: DeployManager::new(),
+        });
+        let mut app = api::router(state);
+
+        // 1. GET /v1/status returns 0.1.0-rc.5 and embedded agent_commit.
+        let status_resp = app
+            .call(Request::get("/v1/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = axum::body::to_bytes(status_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let status_json: HealthResponse = serde_json::from_slice(&status_bytes).unwrap();
+        assert!(status_json.ok);
+        assert_eq!(status_json.agent_version, "0.1.0-rc.5");
+        assert!(!status_json.agent_commit.is_empty());
+
+        // 2. POST /v1/validate forces `dry_run: true` even when request sends `dry_run: false`.
+        let val_req = DeployRequest {
+            revision_id: Some("rev-val".to_owned()),
+            format: "caddyfile".to_owned(),
+            content: ":8080 { respond ok }\n".to_owned(),
+            files: vec![ManagedFilePayload {
+                rel_path: "test.txt".to_owned(),
+                content: "hello".to_owned(),
+                is_secret: false,
+            }],
+            dry_run: false,
+        };
+        let val_resp = app
+            .call(
+                Request::post("/v1/validate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&val_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(val_resp.status(), StatusCode::OK);
+        let val_bytes = axum::body::to_bytes(val_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let val_json: DeployResponse = serde_json::from_slice(&val_bytes).unwrap();
+        assert!(val_json.ok);
+        assert!(val_json.dry_run);
+        assert!(
+            !cfg_path.exists(),
+            "/v1/validate must never write live config"
+        );
+
+        // 3. Oversized (> 10 MiB) body on `/v1/deploy` and `/v1/validate` returns 413 Payload Too Large.
+        let oversized = vec![b'x'; api::MAX_BODY_BYTES + 1024];
+        for endpoint in ["/v1/deploy", "/v1/validate"] {
+            let too_big = app
+                .call(
+                    Request::post(endpoint)
+                        .header("content-type", "application/json")
+                        .body(Body::from(oversized.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        }
+
+        // 4. Duplicate and file/directory-conflicting managed file paths are rejected.
+        assert!(
+            validate_managed_file_set(&[
+                ManagedFilePayload {
+                    rel_path: "a.txt".to_owned(),
+                    content: "1".to_owned(),
+                    is_secret: false,
+                },
+                ManagedFilePayload {
+                    rel_path: "a.txt".to_owned(),
+                    content: "2".to_owned(),
+                    is_secret: false,
+                },
+            ])
+            .is_err()
+        );
+        assert!(
+            validate_managed_file_set(&[
+                ManagedFilePayload {
+                    rel_path: "certs".to_owned(),
+                    content: "file".to_owned(),
+                    is_secret: false,
+                },
+                ManagedFilePayload {
+                    rel_path: "certs/site.crt".to_owned(),
+                    content: "nested".to_owned(),
+                    is_secret: false,
+                },
+            ])
+            .is_err()
+        );
+
+        // 5. Free disk space budget check rejects insufficient free disk and accepts sufficient disk.
+        assert!(check_disk_space_budget(1024 * 1024, 64 * 1024, 2).is_err());
+        assert!(
+            check_disk_space_budget(MIN_FREE_DISK_HEADROOM_BYTES + 512 * 1024, 64 * 1024, 2)
+                .is_ok()
+        );
+
+        // 6. Root target-owner detection logic (root-run ownership safety).
+        assert_eq!(
+            select_target_owner(10001, Some((0, 0)), None, Some((999, 999))),
+            None,
+            "non-root agent keeps its own UID/GID"
+        );
+        assert_eq!(
+            select_target_owner(0, Some((10001, 10001)), None, Some((999, 999))),
+            Some(TargetOwner {
+                uid: 10001,
+                gid: 10001
+            }),
+            "root agent adopts non-root /etc/raddy directory owner"
+        );
+        assert_eq!(
+            select_target_owner(0, Some((0, 0)), None, Some((998, 997))),
+            Some(TargetOwner { uid: 998, gid: 997 }),
+            "root agent on root:root /etc/raddy adopts raddy system user UID/GID"
+        );
+        assert_eq!(
+            select_target_owner(0, Some((0, 997)), None, None),
+            Some(TargetOwner { uid: 0, gid: 997 }),
+            "root agent on root:raddy /etc/raddy without raddy user adopts group GID"
+        );
     }
 }

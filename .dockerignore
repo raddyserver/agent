@@ -1,0 +1,7 @@
+/target/
+/.git/
+/.github/
+/dist/
+*.log
+.DS_Store
+deploy/agent.env

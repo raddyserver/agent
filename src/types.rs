@@ -5,6 +5,8 @@ use serde_json::Value;
 pub struct HealthResponse {
     pub ok: bool,
     pub agent_version: String,
+    #[serde(default)]
+    pub agent_commit: String,
     pub raddy_version: Option<String>,
     pub raddy_healthy: bool,
     pub active_config_sha256: Option<String>,
@@ -26,6 +28,8 @@ pub struct HostMetrics {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricsResponse {
     pub agent_version: String,
+    #[serde(default)]
+    pub agent_commit: String,
     pub raddy_version: Option<String>,
     pub raddy_healthy: bool,
     pub active_config_sha256: Option<String>,
@@ -84,4 +88,6 @@ pub struct ReloadResponse {
     pub ok: bool,
     pub raddy_healthy: bool,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub busy: bool,
 }

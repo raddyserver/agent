@@ -27,7 +27,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.release_tag || github.ref }}
-      - name: Verify release tag matches Cargo.toml version
+      - name: Verify release tag matches Cargo.toml version and CHANGELOG.md
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
         env:
           RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
@@ -36,6 +36,10 @@ jobs:
           actual=$(awk -F'"' '/^version = / { print $2; exit }' Cargo.toml)
           if [[ "$actual" != "$expected" ]]; then
             echo "Tag $RELEASE_TAG expects Cargo.toml version $expected, found $actual" >&2
+            exit 1
+          fi
+          if ! grep -Eq "^## \\[${expected//./\\.}\\]" CHANGELOG.md; then
+            echo "CHANGELOG.md is missing section header ## [$expected]" >&2
             exit 1
           fi
       - uses: dtolnay/rust-toolchain@1.94.0
@@ -49,6 +53,7 @@ jobs:
     needs: check
     permissions:
       contents: read
+      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -65,13 +70,41 @@ jobs:
         with:
           platforms: arm64
       - uses: docker/setup-buildx-action@v3
+        with:
+          driver: docker
       - name: Build Docker image and binary archive (${{ matrix.arch }})
         env:
           ARCH: ${{ matrix.arch }}
+          GH_TOKEN: ${{ github.token }}
+          RADDY_TAG: v0.6.0-rc.13
         run: |
+          raddy_img="ghcr.io/raddyserver/raddy:${RADDY_TAG}"
+          if docker pull --platform "linux/$ARCH" "$raddy_img"; then
+            base_img="$raddy_img"
+          elif printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin \
+            && docker pull --platform "linux/$ARCH" "$raddy_img"; then
+            docker logout ghcr.io >/dev/null 2>&1 || true
+            base_img="$raddy_img"
+          else
+            docker logout ghcr.io >/dev/null 2>&1 || true
+            echo "Direct GHCR pull unavailable; staging SHA256-verified raddy ${RADDY_TAG} (${ARCH}) from GitHub Release"
+            tmp_base=$(mktemp -d)
+            curl -fsSL "https://github.com/raddyserver/raddy/releases/download/${RADDY_TAG}/raddy-linux-${ARCH}.tar.gz" -o "$tmp_base/raddy-linux-${ARCH}.tar.gz"
+            curl -fsSL "https://github.com/raddyserver/raddy/releases/download/${RADDY_TAG}/SHA256SUMS" -o "$tmp_base/SHA256SUMS"
+            (cd "$tmp_base" && grep "  raddy-linux-${ARCH}\\.tar\\.gz$" SHA256SUMS | sha256sum -c -)
+            tar -xzf "$tmp_base/raddy-linux-${ARCH}.tar.gz" -C "$tmp_base" raddy
+            chmod 0755 "$tmp_base/raddy"
+            printf 'FROM debian:bookworm-slim\nCOPY raddy /usr/local/bin/raddy\n' > "$tmp_base/Dockerfile"
+            base_img="local/raddy-bin:${RADDY_TAG}-${ARCH}"
+            docker buildx build --platform "linux/$ARCH" --load --tag "$base_img" "$tmp_base"
+            rm -rf "$tmp_base"
+          fi
+
           docker buildx build \
             --platform "linux/$ARCH" \
             --load \
+            --build-arg "RADDY_IMAGE=$base_img" \
+            --build-arg "GIT_COMMIT=$(git rev-parse --short=12 HEAD)" \
             --tag "raddy-agent-build:$ARCH" \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
             --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
@@ -82,9 +115,9 @@ jobs:
           cid=$(docker create --platform "linux/$ARCH" "raddy-agent-build:$ARCH")
           trap 'docker rm -f "$cid" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
           docker cp "$cid:/usr/local/bin/raddy-agent" "$tmp/raddy-agent"
-          cp README.md deploy/raddy-agent.service deploy/docker-compose.yml deploy/agent.env.example "$tmp/"
+          cp README.md README.ru.md CHANGELOG.md SECURITY.md deploy/raddy-agent.service deploy/docker-compose.yml deploy/agent.env.example "$tmp/"
           mkdir -p dist
-          tar -C "$tmp" -czf "dist/raddy-agent-linux-$ARCH.tar.gz" raddy-agent raddy-agent.service docker-compose.yml agent.env.example README.md
+          tar -C "$tmp" -czf "dist/raddy-agent-linux-$ARCH.tar.gz" raddy-agent raddy-agent.service docker-compose.yml agent.env.example README.md README.ru.md CHANGELOG.md SECURITY.md
           docker save "raddy-agent-build:$ARCH" | gzip > "dist/raddy-agent-image-linux-$ARCH.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
@@ -139,8 +172,19 @@ jobs:
             "$image:$version-amd64" "$image:$version-arm64"
           docker buildx imagetools inspect "$image:$version"
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          python3 - "$bare_version" "$image:$version" > release-notes.md <<'PY'
+          import re, sys
+          ver, img = sys.argv[1], sys.argv[2]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
+          section = m.group(1).strip() if m else ""
+          if section:
+              print(section)
+              print()
+          print("---")
+          print(f"**Artifacts:** Linux `amd64` and `arm64` binaries (`SHA256SUMS` included) and multi-arch Docker image (`{img}`).")
+          PY
           gh release create "$version" --repo "$GITHUB_REPOSITORY" --verify-tag \
             "${flags[@]}" --title "Raddy Agent $version" \
-            --generate-notes \
-            --notes "**Artifacts:** Linux \`amd64\` and \`arm64\` binaries (\`SHA256SUMS\` included) and multi-arch Docker image (\`$image:$version\`)." \
+            --notes-file release-notes.md \
             dist/*.tar.gz dist/SHA256SUMS

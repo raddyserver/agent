@@ -30,7 +30,7 @@ impl FromStr for OptionalPort {
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "raddy-agent",
-    version,
+    version = env!("RADDY_AGENT_LONG_VERSION"),
     about = "Lightweight mTLS node agent for Raddy reverse proxy"
 )]
 pub struct AgentConfig {
@@ -58,7 +58,7 @@ pub struct AgentConfig {
     #[arg(long, env = "AGENT_SERVER_KEY")]
     pub server_key: Option<PathBuf>,
 
-    /// Path to the `raddy` binary used for `validate` and version checks.
+    /// Path to the `raddy` binary used for `validate` and fallback version checks.
     #[arg(long, env = "RADDY_BIN", default_value = "/usr/local/bin/raddy")]
     pub raddy_bin: PathBuf,
 
@@ -74,19 +74,28 @@ pub struct AgentConfig {
     #[arg(long, env = "RADDY_MANAGED_DIR", default_value = "managed")]
     pub managed_dir: String,
 
-    /// Local Raddy metrics/health HTTP endpoint (e.g. `http://127.0.0.1:9100` or `unix:///etc/raddy/metrics.sock`).
+    /// Local Raddy metrics/health HTTP endpoint (e.g. `unix/metrics.sock`, `unix:///run/raddy/metrics.sock`,
+    /// `http://127.0.0.1:9100`, or `off` to disable metrics verification).
+    /// With default `unix/metrics.sock`, both `<config_dir>/metrics.sock` and `/run/raddy/metrics.sock`
+    /// are auto-discovered so Docker and systemd deployments work without extra configuration.
+    #[arg(long, env = "RADDY_METRICS_URL", default_value = "unix/metrics.sock")]
+    pub metrics_url: String,
+
+    /// Fallback runtime Unix domain socket checked when `RADDY_METRICS_URL` resolves to
+    /// `<config_dir>/metrics.sock` and that socket is absent or stale (systemd `RuntimeDirectory=raddy`).
     #[arg(
         long,
-        env = "RADDY_METRICS_URL",
-        default_value = "http://127.0.0.1:9100"
+        env = "RADDY_RUNTIME_METRICS_SOCKET",
+        default_value = "/run/raddy/metrics.sock",
+        hide = true
     )]
-    pub metrics_url: String,
+    pub runtime_metrics_socket: PathBuf,
 
     /// Optional PID file of the running Raddy process (for direct SIGUSR1 reload).
     #[arg(long, env = "RADDY_PID_FILE")]
     pub raddy_pid_file: Option<PathBuf>,
 
-    /// Optional custom reload command executed via `sh -c` (defaults to PID SIGUSR1 or `systemctl reload raddy`).
+    /// Optional custom reload command executed via `sh -c` (defaults to PID SIGUSR1, `pkill -USR1`, or `systemctl reload raddy`).
     #[arg(long, env = "RADDY_RELOAD_CMD")]
     pub reload_cmd: Option<String>,
 }
@@ -104,6 +113,15 @@ impl AgentConfig {
             Some(port) => SocketAddr::new(self.listen.ip(), port),
             None => self.listen,
         }
+    }
+
+    pub fn is_metrics_disabled(&self) -> bool {
+        let trimmed = self.metrics_url.trim();
+        trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("disabled")
+            || trimmed.eq_ignore_ascii_case("false")
     }
 
     pub fn load_cert_bundle(&self) -> Result<NodeCertBundle> {

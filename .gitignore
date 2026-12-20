@@ -1,4 +1,6 @@
 /target
+/dist
 /.env
+deploy/agent.env
 *.log
 .DS_Store

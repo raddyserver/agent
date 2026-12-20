@@ -1,31 +1,39 @@
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS raddy-fetch
-ARG RADDY_VERSION=v0.6.0-rc.12
-ARG TARGETARCH
-RUN set -eux; \
-    apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/*; \
-    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
-    curl -fsSL "https://github.com/raddyserver/raddy/releases/download/${RADDY_VERSION}/raddy-linux-${arch}.tar.gz" -o "/tmp/raddy-linux-${arch}.tar.gz"; \
-    curl -fsSL "https://github.com/raddyserver/raddy/releases/download/${RADDY_VERSION}/SHA256SUMS" -o /tmp/SHA256SUMS; \
-    (cd /tmp && grep "  raddy-linux-${arch}.tar.gz\$" SHA256SUMS | sha256sum -c -); \
-    tar -xzf "/tmp/raddy-linux-${arch}.tar.gz" -C /tmp raddy; \
-    chmod 0755 /tmp/raddy
+# syntax=docker/dockerfile:1
+ARG RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.0-rc.13
+FROM ${RADDY_IMAGE} AS raddy_bin
 
 FROM --platform=$BUILDPLATFORM rust:1.94.0-bookworm AS builder
 ARG BUILDARCH
 ARG TARGETARCH
+ARG GIT_COMMIT=unknown
+ENV GIT_COMMIT=${GIT_COMMIT}
 WORKDIR /build
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 RUN set -eux; \
-    if [ -n "${TARGETARCH:-}" ] && [ -n "${BUILDARCH:-}" ] && [ "$TARGETARCH" != "$BUILDARCH" ] && [ "$TARGETARCH" = "arm64" ]; then \
-      apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross && rm -rf /var/lib/apt/lists/*; \
-      rustup target add aarch64-unknown-linux-gnu; \
-      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-      CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
-      cargo build --locked --release --target aarch64-unknown-linux-gnu; \
-      cp target/aarch64-unknown-linux-gnu/release/raddy-agent /tmp/raddy-agent; \
+    if [ -n "${TARGETARCH:-}" ] && [ -n "${BUILDARCH:-}" ] && [ "$TARGETARCH" != "$BUILDARCH" ]; then \
+      case "$TARGETARCH" in \
+        arm64) \
+          apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross && rm -rf /var/lib/apt/lists/*; \
+          rustup target add aarch64-unknown-linux-gnu; \
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+          CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+          cargo build --locked --release --target aarch64-unknown-linux-gnu; \
+          cp target/aarch64-unknown-linux-gnu/release/raddy-agent /tmp/raddy-agent \
+          ;; \
+        amd64) \
+          apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross && rm -rf /var/lib/apt/lists/*; \
+          rustup target add x86_64-unknown-linux-gnu; \
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+          CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+          cargo build --locked --release --target x86_64-unknown-linux-gnu; \
+          cp target/x86_64-unknown-linux-gnu/release/raddy-agent /tmp/raddy-agent \
+          ;; \
+        *) \
+          echo "unsupported cross-compilation target: ${BUILDARCH} -> ${TARGETARCH}" >&2; \
+          exit 1 \
+          ;; \
+      esac; \
     else \
       cargo build --locked --release; \
       cp target/release/raddy-agent /tmp/raddy-agent; \
@@ -37,9 +45,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 raddy \
     && useradd --uid 10001 --gid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin raddy \
-    && install -d -o 10001 -g 10001 -m 0755 /etc/raddy
+    && install -d -o 10001 -g 10001 -m 0750 /etc/raddy /etc/raddy/managed \
+    && printf ':80 {\n    respond /healthz "ok" 200\n}\n' > /etc/raddy/Raddyfile \
+    && printf '{"sites":[{"hosts":["*"],"tls":false,"responses":[{"path":"/healthz","status":200,"body":"ok"}]}]}\n' > /etc/raddy/raddy.json \
+    && chown 10001:10001 /etc/raddy/Raddyfile /etc/raddy/raddy.json \
+    && chmod 0644 /etc/raddy/Raddyfile /etc/raddy/raddy.json
 COPY --from=builder /tmp/raddy-agent /usr/local/bin/raddy-agent
-COPY --from=raddy-fetch /tmp/raddy /usr/local/bin/raddy
+COPY --from=raddy_bin /usr/local/bin/raddy /usr/local/bin/raddy
 USER 10001:10001
 EXPOSE 8481
 ENTRYPOINT ["/usr/local/bin/raddy-agent"]
