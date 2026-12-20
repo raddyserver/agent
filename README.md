@@ -10,7 +10,7 @@ Lightweight, zero-root **TLS 1.3 mutual TLS (mTLS)** node agent for centralized 
 
 ## Highlights
 
-- **Strict TLS 1.3 Mutual TLS (`Panel -> Node`):** Listens on `AGENT_LISTEN` (default `0.0.0.0:8481`) using `rustls` (`ring` crypto provider) restricted exclusively to **TLS 1.3** with mandatory client-certificate verification pinned to the Panel Root CA inside `NODE_CERT`.
+- **Strict TLS 1.3 Mutual TLS (`Panel -> Node`) & Address-Independent Identity:** Listens on `AGENT_LISTEN` (default `0.0.0.0:8481`) using `rustls` (`ring` crypto provider) restricted exclusively to **TLS 1.3** with mandatory client-certificate verification pinned to the Panel Root CA inside `NODE_CERT`. `NODE_CERT` uses an address-independent internal certificate identity (`raddy-agent.internal`) pinned in `raddy-panel` by its exact SHA-256 certificate fingerprint — so changing a node's IP address, DNS hostname, or display name in `raddy-panel` requires zero certificate re-issuance or agent restarts.
 - **Zero Panel Credentials on Edge Nodes:** Edge nodes store **zero** knowledge of the control panel's IP address, hostname, database, or Root CA private key. Compromising an edge node yields no credentials capable of authenticating to the panel or other nodes.
 - **Zero-Root Least Privilege (`User=raddy` & `10001:10001`):**
   - **Docker Compose:** Both `raddy` and `raddy-agent` run non-root as UID/GID `10001:10001` with **no `docker.sock` mount**.
@@ -18,6 +18,7 @@ Lightweight, zero-root **TLS 1.3 mutual TLS (mTLS)** node agent for centralized 
 - **Clean-Slate Atomic Swap & Zero-Scrubbing:** Builds `<stage_dir>/managed` strictly from the active revision's file payload (detached, renamed, or revoked TLS `.key` files are never carried forward), `fsync`s every file and directory, swaps `managed/` atomically in a single VFS operation via Linux `renameat2(RENAME_EXCHANGE)` (with portable fallback), and overwrites old snapshot files with zero bytes (`fsync`) before unlinking once reload succeeds.
 - **Verified `SIGUSR1` Reload & Automatic Rollback:** Polls Raddy's local `/metrics?format=json` (`reloads.ok` / `reloads.error`) and `/healthz` after signaling `SIGUSR1`. If metrics are unreachable, `reloads.error` increments, or `/healthz` fails, `raddy-agent` atomically restores the previous configuration and `managed/` tree and re-signals `raddy`.
 - **Zero-Config Unix Metrics Socket Auto-Discovery:** With default `RADDY_METRICS_URL=unix/metrics.sock`, automatically discovers both `/etc/raddy/metrics.sock` (Docker shared volume) and `/run/raddy/metrics.sock` (`systemd` `RuntimeDirectory=raddy`), skipping absent or stale (`ECONNREFUSED`) sockets.
+- **Native `tls internal` & Managed TLS Support:** Seamlessly validates and deploys profiles using Raddy `v0.6.0-rc.14`'s `tls internal` Local Authority (named hosts, wildcards, IP literals, catch-all on-demand SNI, and Layer 4 TLS termination) as well as panel-managed ACME and self-signed TLS certificate/key pairs. Isolated `raddy validate` runs completely offline without touching persistent PKI storage, while live `raddy` persists its 2-tier Local Authority under `/data/pki/local` (Docker) or `/var/lib/raddy/pki/local` (`systemd`).
 - **Concurrency & Disk Safety:** Non-blocking deploy/reload mutex returns `HTTP 409 Conflict` (`stage: "busy"`) to concurrent mutations; pre-flight `statvfs` check verifies free disk space (`2× payload + 4 MiB` headroom) before staging; child subprocesses (`raddy validate`, `pkill`) run with `env_clear()` so `NODE_CERT` never leaks into child environments.
 
 ---
@@ -49,10 +50,10 @@ Lightweight, zero-root **TLS 1.3 mutual TLS (mTLS)** node agent for centralized 
 
 ## Quick Start — Docker Compose (`raddy` + `raddy-agent`)
 
-`deploy/docker-compose.yml` runs `raddy` (`v0.6.0-rc.13`) and `raddy-agent` (`v0.1.0-rc.5`) in host network mode (`network_mode: host`) for native client IPv4/IPv6 preservation and zero NAT overhead:
+`deploy/docker-compose.yml` runs `raddy` (`v0.6.0-rc.14`) and `raddy-agent` (`v0.1.0-rc.6`) in host network mode (`network_mode: host`) for native client IPv4/IPv6 preservation and zero NAT overhead:
 
-1. **`raddy-init`** runs once at startup to initialize `/etc/raddy`, `/etc/raddy/managed` (`0750`, `10001:10001`), `/data` (`0700`, `10001:10001`), and a minimal starter `Raddyfile` when `raddy_etc` is empty.
-2. **`raddy`** runs as `10001:10001` with `cap_add: [NET_BIND_SERVICE]` and exposes its metrics/health endpoint on `/etc/raddy/metrics.sock` (`0600`) inside the shared `raddy_etc` volume — no TCP metrics port or `metrics_addr` directive in `Raddyfile` is required.
+1. **`raddy-init`** runs once at startup to initialize `/etc/raddy`, `/etc/raddy/managed` (`0750`, `10001:10001`), `/data` (`0700`, `10001:10001`), and a minimal starter `Raddyfile` (`:80 { respond "Hello world from Raddy!" }`) when `raddy_etc` is empty.
+2. **`raddy`** runs as `10001:10001` with `cap_add: [NET_BIND_SERVICE]`, persists ACME and `tls internal` Local Authority state in `/data` (`RADDY_DATA_DIR=/data`), and exposes its metrics/health endpoint on `/etc/raddy/metrics.sock` (`0600`) inside the shared `raddy_etc` volume — no TCP metrics port or `metrics_addr` directive in `Raddyfile` is required.
 3. **`agent`** runs as `10001:10001`, shares `pid: "service:raddy"` for direct same-UID `SIGUSR1` reloads, scrapes `/etc/raddy/metrics.sock` automatically, and listens on `:8481` (TLS 1.3 mTLS).
 
 ```sh
@@ -78,9 +79,9 @@ docker compose exec agent raddy --version
 
 ## Quick Start — Bare-Metal Linux (`systemd`)
 
-`deploy/raddy-agent.service` is designed to pair directly with [`raddy.service`](https://github.com/raddyserver/raddy/blob/v0.6.0-rc.13/deploy/raddy.service):
+`deploy/raddy-agent.service` is designed to pair directly with [`raddy.service`](https://github.com/raddyserver/raddy/blob/v0.6.0-rc.14/deploy/raddy.service):
 
-- `raddy.service` runs as `User=raddy`, `Group=raddy` with `ReadOnlyPaths=/etc/raddy` and `RuntimeDirectory=raddy` (binding `/run/raddy/metrics.sock` with mode `0660`).
+- `raddy.service` runs as `User=raddy`, `Group=raddy` with `ReadOnlyPaths=/etc/raddy`, `ReadWritePaths=/var/lib/raddy` (persisting ACME and `tls internal` Local Authority state under `/var/lib/raddy/pki/local`), and `RuntimeDirectory=raddy` (binding `/run/raddy/metrics.sock` with mode `0660`).
 - `raddy-agent.service` runs as `User=raddy`, `Group=raddy` with `ProtectSystem=strict`, `ReadWritePaths=/etc/raddy -/run/raddy`, and `UMask=0027`.
 - `/etc/raddy/agent.env` is owned `root:root` (`0600`): `systemd` (PID 1) loads `EnvironmentFile=/etc/raddy/agent.env` before dropping privileges to `User=raddy`, keeping `NODE_CERT` unreadable on disk even to the `raddy` worker user, while `raddy-agent` scrubs its environment before spawning any child process.
 
@@ -100,7 +101,7 @@ sudo install -d -o raddy -g raddy -m 0750 /etc/raddy /etc/raddy/managed /var/lib
 
 # Seed a starter Raddyfile if none exists yet
 if [ ! -s /etc/raddy/Raddyfile ]; then
-  printf ':80 {\n    respond /healthz "ok" 200\n}\n' | sudo tee /etc/raddy/Raddyfile >/dev/null
+  printf ':80 {\n    respond "Hello world from Raddy!"\n}\n' | sudo tee /etc/raddy/Raddyfile >/dev/null
   sudo chown raddy:raddy /etc/raddy/Raddyfile
   sudo chmod 0644 /etc/raddy/Raddyfile
 fi
@@ -177,9 +178,9 @@ Every endpoint requires a valid TLS 1.3 client certificate signed by the configu
 ```json
 {
   "ok": true,
-  "agent_version": "0.1.0-rc.5",
-  "agent_commit": "fc540b75196b",
-  "raddy_version": "raddy 0.6.0-rc.13",
+  "agent_version": "0.1.0-rc.6",
+  "agent_commit": "2657ec698cd2",
+  "raddy_version": "raddy 0.6.0-rc.14",
   "raddy_healthy": true,
   "active_config_sha256": "e3c766081e8d27a36b79b41a710f243d98f64d5fe77a16e475ac25e077a772e6",
   "uptime_secs": 86400
@@ -236,8 +237,8 @@ Response (`200 OK` on success, `422 Unprocessable Entity` on `prepare` / `valida
   - When metrics are enabled (default), `raddy-agent` requires post-reload confirmation from Raddy's `/metrics?format=json` and `/healthz` before committing a deployment.
   - Ensure `raddy` is running and has not disabled metrics (`metrics_addr off`), and that `raddy-agent` runs under the same user/group (`User=raddy` on `systemd`, `10001:10001` in Docker) so it has read/write permission on `/run/raddy/metrics.sock` (`0660`) or `/etc/raddy/metrics.sock` (`0600`).
   - Only set `RADDY_METRICS_URL=off` if you intentionally run `raddy` with metrics disabled.
-- **Node shows `offline` in `raddy-panel` after changing the node's IP or hostname:**
-  - Server certificates inside `NODE_CERT` bind the node's IP/DNS Subject Alternative Name (SAN). Updating a node's host in `raddy-panel` automatically reissues a new `NODE_CERT`; paste the updated `NODE_CERT` into `agent.env` and restart `raddy-agent`.
+- **Node shows `offline` in `raddy-panel` after rotating the node certificate:**
+  - `NODE_CERT` is address-independent (`raddy-agent.internal`) and SHA-256 fingerprint-pinned, so editing a node's IP address, DNS hostname, or name in `raddy-panel` works without touching `agent.env`. However, if an administrator explicitly clicks **Rotate certificate** for a node in `raddy-panel`, the old fingerprint is revoked — copy the newly generated `NODE_CERT` from the node's **Setup / Config** tab into `agent.env` and restart `raddy-agent`.
 - **`config format "json" requires RADDY_CONFIG_PATH to end with .json` (or vice versa):**
   - Raddy selects its JSON vs `Raddyfile` parser based on whether `--config` ends with `.json`. Match the profile format in `raddy-panel` to `RADDY_CONFIG_PATH` (`/etc/raddy/Raddyfile` for `caddyfile`, `/etc/raddy/raddy.json` for `json`).
 - **`HTTP 409 Conflict` (`"stage": "busy"`):**
@@ -259,9 +260,9 @@ Multi-architecture Docker build (`linux/amd64` and `linux/arm64`):
 ```sh
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  --build-arg RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.0-rc.13 \
+  --build-arg RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.0-rc.14 \
   --build-arg GIT_COMMIT="$(git rev-parse --short=12 HEAD)" \
-  -t ghcr.io/raddyserver/agent:v0.1.0-rc.5 .
+  -t ghcr.io/raddyserver/agent:v0.1.0-rc.6 .
 ```
 
 ## License

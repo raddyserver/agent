@@ -954,7 +954,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "raddy-agent"
-version = "0.1.0-rc.5"
+version = "0.1.0-rc.6"
 dependencies = [
  "anyhow",
  "axum",

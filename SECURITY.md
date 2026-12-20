@@ -6,12 +6,12 @@
 
 | Version | Supported |
 |---|---|
-| `0.1.0-rc.5` (latest `main`) | Yes |
-| `< 0.1.0-rc.5` | No — upgrade to `0.1.0-rc.5` or newer |
+| `0.1.0-rc.6` (latest `main`) | Yes |
+| `< 0.1.0-rc.6` | No — upgrade to `0.1.0-rc.6` or newer |
 
 ## Security Architecture
 
-- **Mandatory TLS 1.3 Mutual TLS (`Panel -> Node`):** `raddy-agent` rejects TLS 1.2 and unauthenticated clients at the TLS handshake layer (`WebPkiClientVerifier` over `rustls` + `ring`). Every API call must present a client certificate chained to the Panel Root CA embedded in `NODE_CERT` (or `--ca-cert`).
+- **Mandatory TLS 1.3 Mutual TLS (`Panel -> Node`) & Fingerprint Pinning:** `raddy-agent` rejects TLS 1.2 and unauthenticated clients at the TLS handshake layer (`WebPkiClientVerifier` over `rustls` + `ring`). Every API call must present a client certificate chained to the Panel Root CA embedded in `NODE_CERT` (or `--ca-cert`). Conversely, `raddy-panel` verifies each node's address-independent `NODE_CERT` (`CN=raddy-node`, `SAN=raddy-agent.internal`) against both the Panel Root CA signature chain and the node's exact SHA-256 certificate fingerprint pin, enabling node IP/hostname changes without weakening mTLS authentication or requiring certificate re-issuance.
 - **Zero Control-Plane Blast Radius on Edge Nodes:** Edge nodes hold only the Panel Root CA *public* certificate and their own node server certificate/key. No panel admin tokens, database credentials, or Root CA private keys ever leave `raddy-panel`.
 - **Zero-Root Execution (`User=raddy` & UID `10001`):** Both the container image (`USER 10001:10001`, no `docker.sock`) and the `systemd` unit (`User=raddy`, `Group=raddy`, `NoNewPrivileges=true`, `ProtectSystem=strict`, `PrivateTmp=true`, `PrivateDevices=true`, `MemoryDenyWriteExecute=true`, `UMask=0027`) run unprivileged. Under `systemd`, `/etc/raddy/agent.env` can remain `0600 root:root` (loaded by PID 1 prior to privilege drop), and child processes (`raddy validate`, `pkill`, `systemctl`, `journalctl`) run with `env_clear()` and a fixed `PATH` so `NODE_CERT` is never exposed to subprocesses.
 - **TOCTOU-Free Secret Creation & Zero-Scrubbing:** Staging directories are created with mode `0700` and secret files (`is_secret: true`) are opened directly with mode `0600` (`fchown` + `fchmod` + `fsync` on the open descriptor before atomic swap). Clean-slate `managed/` staging ensures detached or revoked TLS private keys are never carried forward; once post-reload verification succeeds, previous snapshot files are overwritten with zero bytes (`fsync`) before `unlink`.

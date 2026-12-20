@@ -310,6 +310,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mtls_accepts_address_independent_internal_node_cert() {
+        let _ = crate::tls::ring_provider().install_default();
+        let mut ca_params = CertificateParams::new(vec![]).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.distinguished_name = DistinguishedName::new();
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca_params, ca_key);
+
+        let srv_params = CertificateParams::new(vec!["raddy-agent.internal".to_owned()]).unwrap();
+        let srv_key = KeyPair::generate().unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &issuer).unwrap();
+
+        let cli_params = CertificateParams::new(vec!["raddy-panel.internal".to_owned()]).unwrap();
+        let cli_key = KeyPair::generate().unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &issuer).unwrap();
+
+        let bundle = NodeCertBundle {
+            ca_cert_pem: ca_cert.pem(),
+            server_cert_pem: srv_cert.pem(),
+            server_key_pem: srv_key.serialize_pem(),
+        };
+        let acceptor = build_mtls_acceptor(&bundle).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor.accept(tcp).await.unwrap();
+        });
+
+        let mut roots = RootCertStore::empty();
+        let ca_ders: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(ca_cert.pem().as_bytes())
+                .collect::<Result<_, _>>()
+                .unwrap();
+        roots.add_parsable_certificates(ca_ders);
+        let cli_certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(cli_cert.pem().as_bytes())
+                .collect::<Result<_, _>>()
+                .unwrap();
+        let cli_key_der =
+            PrivateKeyDer::from_pem_slice(cli_key.serialize_pem().as_bytes()).unwrap();
+        let provider = Arc::new(crate::tls::ring_provider());
+        let auth_cfg = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(cli_certs, cli_key_der)
+            .unwrap();
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let conn = TlsConnector::from(Arc::new(auth_cfg));
+        let sni = ServerName::try_from("raddy-agent.internal").unwrap();
+        let tls = conn.connect(sni, tcp).await.expect(
+            "address-independent raddy-agent.internal NODE_CERT must succeed over IP socket",
+        );
+        assert_eq!(
+            tls.get_ref().1.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        drop(tls);
+        srv_task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn staged_deploy_validates_applies_and_rolls_back_on_reload_failure() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg_path = tmp.path().join("Raddyfile");
@@ -1709,7 +1774,7 @@ mod tests {
         });
         let mut app = api::router(state);
 
-        // 1. GET /v1/status returns 0.1.0-rc.5 and embedded agent_commit.
+        // 1. GET /v1/status returns 0.1.0-rc.6 and embedded agent_commit.
         let status_resp = app
             .call(Request::get("/v1/status").body(Body::empty()).unwrap())
             .await
@@ -1720,7 +1785,8 @@ mod tests {
             .unwrap();
         let status_json: HealthResponse = serde_json::from_slice(&status_bytes).unwrap();
         assert!(status_json.ok);
-        assert_eq!(status_json.agent_version, "0.1.0-rc.5");
+        assert_eq!(status_json.agent_version, "0.1.0-rc.6");
+        assert_eq!(status_json.agent_version, env!("CARGO_PKG_VERSION"));
         assert!(!status_json.agent_commit.is_empty());
 
         // 2. POST /v1/validate forces `dry_run: true` even when request sends `dry_run: false`.

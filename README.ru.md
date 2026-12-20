@@ -10,7 +10,7 @@
 
 ## Ключевые возможности
 
-- **Строгий TLS 1.3 Mutual TLS (`Panel -> Node`):** Слушает `AGENT_LISTEN` (по умолчанию `0.0.0.0:8481`) на базе `rustls` (криптопровайдер `ring`), принимает **только TLS 1.3** и требует клиентский сертификат, подписанный корневым УЦ панели (Panel Root CA) из бандла `NODE_CERT`.
+- **Строгий TLS 1.3 Mutual TLS (`Panel -> Node`) и независимость от IP/имени хоста:** Слушает `AGENT_LISTEN` (по умолчанию `0.0.0.0:8481`) на базе `rustls` (криптопровайдер `ring`), принимает **только TLS 1.3** и требует клиентский сертификат, подписанный корневым УЦ панели (Panel Root CA) из бандла `NODE_CERT`. Сам `NODE_CERT` использует внутренний идентификатор (`raddy-agent.internal`), привязанный в `raddy-panel` по точному SHA-256 отпечатку сертификата, поэтому смена IP-адреса, DNS-имени или названия узла в `raddy-panel` не требует перевыпуска `NODE_CERT` или перезапуска агента.
 - **Отсутствие секретов панели на узлах:** Прокси-узлы **не хранят** IP-адрес или домен панели, ключи базы данных или закрытый ключ корневого УЦ панели. Компрометация отдельного узла не даёт учётных данных для доступа к панели или другим узлам.
 - **Работа без `root` по принципу наименьших привилегий (`User=raddy` и `10001:10001`):**
   - **Docker Compose:** Контейнеры `raddy` и `raddy-agent` работают от непривилегированного пользователя `10001:10001` **без проброса `docker.sock`**.
@@ -18,6 +18,7 @@
 - **Атомарная подмена `managed/` с чистого листа и затирание секретов:** Каталог `<stage_dir>/managed` формируется строго из файлов текущей ревизии (откреплённые, переименованные или отозванные TLS-ключи `.key` никогда не переносятся из прошлых ревизий), каждый файл и каталог синхронизируется на диск через `fsync`, подмена `managed/` выполняется одной атомарной операцией VFS через Linux `renameat2(RENAME_EXCHANGE)` (с переносимым резервным механизмом), а после успешной перезагрузки старые файлы секретов перезаписываются нулями (`fsync`) перед удалением.
 - **Проверка перезагрузки `SIGUSR1` и автоматический откат:** После отправки `SIGUSR1` агент опрашивает локальные эндпоинты `/metrics?format=json` (`reloads.ok` / `reloads.error`) и `/healthz`. Если метрики недоступны, счётчик `reloads.error` увеличился или `/healthz` вернул ошибку, `raddy-agent` атомарно возвращает предыдущую конфигурацию и дерево `managed/`, после чего повторно отправляет сигнал `raddy`.
 - **Автообнаружение Unix-сокета метрик без ручной настройки:** При значении по умолчанию `RADDY_METRICS_URL=unix/metrics.sock` агент автоматически проверяет `/etc/raddy/metrics.sock` (общий том в Docker) и `/run/raddy/metrics.sock` (`RuntimeDirectory=raddy` в `systemd`), пропуская отсутствующие или устаревшие (`ECONNREFUSED`) сокеты.
+- **Нативная поддержка `tls internal` и управляемых TLS-сертификатов:** Бесшовно проверяет и развёртывает профили с локальным УЦ `tls internal` в Raddy `v0.6.0-rc.14` (именованные домены, wildcard-хосты, IP-литералы, catch-all on-demand SNI и Layer 4 терминация TLS), а также ACME и самоподписанные сертификаты из `raddy-panel`. Изолированный `raddy validate` выполняется полностью автономно без обращения к диску, а рабочий процесс `raddy` сохраняет двухзвенный локальный УЦ в `/data/pki/local` (Docker) или `/var/lib/raddy/pki/local` (`systemd`).
 - **Защита от гонок и переполнения диска:** Неблокирующий мьютекс развёртывания/перезагрузки мгновенно возвращает `HTTP 409 Conflict` (`stage: "busy"`) при параллельных запросах; предварительная проверка `statvfs` убеждается в наличии свободного места на диске (`2× размер полезной нагрузки + 4 МиБ` запаса); дочерние процессы (`raddy validate`, `pkill`) запускаются с `env_clear()`, исключая утечку `NODE_CERT` через переменные окружения.
 
 ---
@@ -49,10 +50,10 @@
 
 ## Быстрый старт — Docker Compose (`raddy` + `raddy-agent`)
 
-`deploy/docker-compose.yml` запускает `raddy` (`v0.6.0-rc.13`) и `raddy-agent` (`v0.1.0-rc.5`) в сетевом режиме хоста (`network_mode: host`) для сохранения реальных клиентских IPv4/IPv6-адресов и нулевых накладных расходов Docker NAT:
+`deploy/docker-compose.yml` запускает `raddy` (`v0.6.0-rc.14`) и `raddy-agent` (`v0.1.0-rc.6`) в сетевом режиме хоста (`network_mode: host`) для сохранения реальных клиентских IPv4/IPv6-адресов и нулевых накладных расходов Docker NAT:
 
-1. **`raddy-init`** однократно выполняется при старте и инициализирует `/etc/raddy`, `/etc/raddy/managed` (`0750`, `10001:10001`), `/data` (`0700`, `10001:10001`) и стартовый `Raddyfile`, если том `raddy_etc` пуст.
-2. **`raddy`** работает от `10001:10001` с `cap_add: [NET_BIND_SERVICE]` и публикует метрики и `/healthz` на Unix-сокете `/etc/raddy/metrics.sock` (`0600`) в общем томе `raddy_etc` — открывать TCP-порт метрик или указывать `metrics_addr` в `Raddyfile` не требуется.
+1. **`raddy-init`** однократно выполняется при старте и инициализирует `/etc/raddy`, `/etc/raddy/managed` (`0750`, `10001:10001`), `/data` (`0700`, `10001:10001`) и стартовый `Raddyfile` (`:80 { respond "Hello world from Raddy!" }`), если том `raddy_etc` пуст.
+2. **`raddy`** работает от `10001:10001` с `cap_add: [NET_BIND_SERVICE]`, сохраняет состояние ACME и локального УЦ `tls internal` в `/data` (`RADDY_DATA_DIR=/data`) и публикует метрики и `/healthz` на Unix-сокете `/etc/raddy/metrics.sock` (`0600`) в общем томе `raddy_etc` — открывать TCP-порт метрик или указывать `metrics_addr` в `Raddyfile` не требуется.
 3. **`agent`** работает от `10001:10001`, разделяет пространство PID с `raddy` (`pid: "service:raddy"`) для прямой отправки `SIGUSR1`, автоматически находит `/etc/raddy/metrics.sock` и принимает mTLS-соединения панели на порту `:8481`.
 
 ```sh
@@ -78,9 +79,9 @@ docker compose exec agent raddy --version
 
 ## Быстрый старт — Bare-Metal Linux (`systemd`)
 
-Юнит `deploy/raddy-agent.service` спроектирован для совместной работы с [`raddy.service`](https://github.com/raddyserver/raddy/blob/v0.6.0-rc.13/deploy/raddy.service):
+Юнит `deploy/raddy-agent.service` спроектирован для совместной работы с [`raddy.service`](https://github.com/raddyserver/raddy/blob/v0.6.0-rc.14/deploy/raddy.service):
 
-- `raddy.service` работает от `User=raddy`, `Group=raddy` с `ReadOnlyPaths=/etc/raddy` и `RuntimeDirectory=raddy` (создаёт сокет `/run/raddy/metrics.sock` с правами `0660`).
+- `raddy.service` работает от `User=raddy`, `Group=raddy` с `ReadOnlyPaths=/etc/raddy`, `ReadWritePaths=/var/lib/raddy` (сохраняя состояние ACME и локального УЦ `tls internal` в `/var/lib/raddy/pki/local`) и `RuntimeDirectory=raddy` (создаёт сокет `/run/raddy/metrics.sock` с правами `0660`).
 - `raddy-agent.service` работает от `User=raddy`, `Group=raddy` с `ProtectSystem=strict`, `ReadWritePaths=/etc/raddy -/run/raddy` и `UMask=0027`.
 - Файл `/etc/raddy/agent.env` принадлежит `root:root` (`0600`): `systemd` (PID 1) считывает `EnvironmentFile=/etc/raddy/agent.env` до сброса привилегий на `User=raddy`, поэтому `NODE_CERT` на диске недоступен для чтения даже процессу `raddy`, а сам `raddy-agent` очищает окружение перед запуском дочерних команд.
 
@@ -100,7 +101,7 @@ sudo install -d -o raddy -g raddy -m 0750 /etc/raddy /etc/raddy/managed /var/lib
 
 # Создайте стартовый Raddyfile, если конфигурация ещё отсутствует
 if [ ! -s /etc/raddy/Raddyfile ]; then
-  printf ':80 {\n    respond /healthz "ok" 200\n}\n' | sudo tee /etc/raddy/Raddyfile >/dev/null
+  printf ':80 {\n    respond "Hello world from Raddy!"\n}\n' | sudo tee /etc/raddy/Raddyfile >/dev/null
   sudo chown raddy:raddy /etc/raddy/Raddyfile
   sudo chmod 0644 /etc/raddy/Raddyfile
 fi
@@ -177,9 +178,9 @@ sudo systemctl status raddy-agent.service
 ```json
 {
   "ok": true,
-  "agent_version": "0.1.0-rc.5",
-  "agent_commit": "fc540b75196b",
-  "raddy_version": "raddy 0.6.0-rc.13",
+  "agent_version": "0.1.0-rc.6",
+  "agent_commit": "2657ec698cd2",
+  "raddy_version": "raddy 0.6.0-rc.14",
   "raddy_healthy": true,
   "active_config_sha256": "e3c766081e8d27a36b79b41a710f243d98f64d5fe77a16e475ac25e077a772e6",
   "uptime_secs": 86400
@@ -236,8 +237,8 @@ sudo systemctl status raddy-agent.service
   - Когда метрики включены (режим по умолчанию), `raddy-agent` требует подтверждения успешной перезагрузки от `/metrics?format=json` и `/healthz` перед фиксацией деплоя.
   - Убедитесь, что `raddy` запущен, метрики не отключены директивой `metrics_addr off`, а `raddy-agent` работает под тем же пользователем/группой (`User=raddy` в `systemd`, `10001:10001` в Docker) и имеет доступ к `/run/raddy/metrics.sock` (`0660`) или `/etc/raddy/metrics.sock` (`0600`).
   - Устанавливайте `RADDY_METRICS_URL=off` только если метрики в `raddy` отключены намеренно.
-- **Узел отображается как `offline` в `raddy-panel` после смены IP-адреса или имени хоста:**
-  - Серверный сертификат в `NODE_CERT` привязан к IP/DNS Subject Alternative Name (SAN) узла. При изменении адреса узла в `raddy-panel` автоматически выпускается новый `NODE_CERT` — обновите `NODE_CERT` в `agent.env` и перезапустите `raddy-agent`.
+- **Узел отображается как `offline` в `raddy-panel` после ручной ротации сертификата узла:**
+  - `NODE_CERT` не привязан к IP-адресу или имени хоста (`raddy-agent.internal`) и проверяется по SHA-256 отпечатку, поэтому смена IP-адреса, DNS-имени или названия узла в `raddy-panel` работает прозрачно без изменения `agent.env`. Однако если администратор явно выполнил ротацию сертификата (**Rotate certificate**) в `raddy-panel`, старый отпечаток отзывается — скопируйте новый `NODE_CERT` из вкладки **Установка / Конфиг** узла в `agent.env` и перезапустите `raddy-agent`.
 - **`config format "json" requires RADDY_CONFIG_PATH to end with .json` (или наоборот):**
   - `raddy` выбирает парсер JSON или `Raddyfile` по расширению файла `--config`. Согласуйте формат профиля в `raddy-panel` с `RADDY_CONFIG_PATH` (`/etc/raddy/Raddyfile` для `caddyfile`, `/etc/raddy/raddy.json` для `json`).
 - **`HTTP 409 Conflict` (`"stage": "busy"`):**
@@ -259,9 +260,9 @@ cargo build --locked --release
 ```sh
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  --build-arg RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.0-rc.13 \
+  --build-arg RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.0-rc.14 \
   --build-arg GIT_COMMIT="$(git rev-parse --short=12 HEAD)" \
-  -t ghcr.io/raddyserver/agent:v0.1.0-rc.5 .
+  -t ghcr.io/raddyserver/agent:v0.1.0-rc.6 .
 ```
 
 ## Лицензия

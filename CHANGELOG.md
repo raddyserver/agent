@@ -4,6 +4,15 @@ All notable changes to `raddy-agent` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-rc.6] - 2026-12-20
+
+### Added
+- **Bundled `raddy v0.6.0-rc.14` with `tls internal` Local PKI support:** Container images and `deploy/docker-compose.yml` now bundle and target `ghcr.io/raddyserver/raddy:v0.6.0-rc.14`, enabling Caddy-style `tls internal` across named hosts, wildcards, IP literals, catch-all on-demand SNI listeners, and Layer 4 TLS termination. Isolated `raddy validate` validates `tls internal` profiles offline with zero filesystem side effects, while runtime `raddy` persists its 2-tier Local Authority under `/data/pki/local` (`RADDY_DATA_DIR=/data` in Docker) or `/var/lib/raddy/pki/local` (`systemd`).
+- **Address-independent `NODE_CERT` mTLS test & documentation:** Added test coverage and operational documentation for `raddy-panel` `v0.1.0-rc.6`'s fingerprint-pinned, address-independent `NODE_CERT` (`raddy-agent.internal`), allowing node IP addresses, DNS hostnames, and display names to change without re-enrolling or restarting `raddy-agent`.
+
+### Changed
+- **Simplified starter configuration:** Updated `Dockerfile`, `deploy/docker-compose.yml` (`raddy-init`), and documentation starter `Raddyfile` / `raddy.json` templates to `:80 { respond "Hello world from Raddy!" }`, matching `raddy-panel` `v0.1.0-rc.6` while continuing to probe `/healthz` over the local Unix metrics socket.
+
 ## [0.1.0-rc.5] - 2026-12-20
 
 ### Added
@@ -56,6 +65,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Cached Raddy version detection and background-sampled host CPU, memory, load average, and uptime telemetry.
   - Hardened `systemd` service unit (`deploy/raddy-agent.service`) and multi-arch (`linux/amd64`, `linux/arm64`) GitHub Actions CI & Release workflows.
 
+[0.1.0-rc.6]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.5...v0.1.0-rc.6
 [0.1.0-rc.5]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.4...v0.1.0-rc.5
 [0.1.0-rc.4]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.3...v0.1.0-rc.4
 [0.1.0-rc.3]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.2...v0.1.0-rc.3
