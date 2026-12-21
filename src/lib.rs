@@ -1774,7 +1774,7 @@ mod tests {
         });
         let mut app = api::router(state);
 
-        // 1. GET /v1/status returns 0.1.0-rc.6 and embedded agent_commit.
+        // 1. GET /v1/status returns Cargo package version and embedded agent_commit.
         let status_resp = app
             .call(Request::get("/v1/status").body(Body::empty()).unwrap())
             .await
@@ -1785,7 +1785,6 @@ mod tests {
             .unwrap();
         let status_json: HealthResponse = serde_json::from_slice(&status_bytes).unwrap();
         assert!(status_json.ok);
-        assert_eq!(status_json.agent_version, "0.1.0-rc.6");
         assert_eq!(status_json.agent_version, env!("CARGO_PKG_VERSION"));
         assert!(!status_json.agent_commit.is_empty());
 

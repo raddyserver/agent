@@ -76,7 +76,7 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           GH_TOKEN: ${{ github.token }}
-          RADDY_TAG: v0.6.0-rc.14
+          RADDY_TAG: v0.6.0-rc.15
         run: |
           raddy_img="ghcr.io/raddyserver/raddy:${RADDY_TAG}"
           if docker pull --platform "linux/$ARCH" "$raddy_img"; then

@@ -6,8 +6,8 @@
 
 | Version | Supported |
 |---|---|
-| `0.1.0-rc.6` (latest `main`) | Yes |
-| `< 0.1.0-rc.6` | No — upgrade to `0.1.0-rc.6` or newer |
+| `0.1.0-rc.7` (latest `main`) | Yes |
+| `< 0.1.0-rc.7` | No — upgrade to `0.1.0-rc.7` or newer |
 
 ## Security Architecture
 

@@ -4,6 +4,11 @@ All notable changes to `raddy-agent` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-rc.7] - 2026-12-21
+
+### Changed
+- **Bundled `raddy v0.6.0-rc.15` with per-site, Layer 4 stream & HTTP traffic byte telemetry:** Container images (`Dockerfile`), `.github/workflows/release.yml`, `deploy/docker-compose.yml`, and `deploy/agent.env.example` now bundle and target `ghcr.io/raddyserver/raddy:v0.6.0-rc.15`. `GET /v1/metrics` forwards `raddy v0.6.0-rc.15`'s lock-free per-site HTTP request/status/byte counters (`http_bytes_in_total`, `http_bytes_out_total`) and per-Layer-4-stream connection/byte telemetry directly to `raddy-panel` (`v0.1.0-rc.9+`) for real-time and historical analytics.
+
 ## [0.1.0-rc.6] - 2026-12-20
 
 ### Added
@@ -65,6 +70,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Cached Raddy version detection and background-sampled host CPU, memory, load average, and uptime telemetry.
   - Hardened `systemd` service unit (`deploy/raddy-agent.service`) and multi-arch (`linux/amd64`, `linux/arm64`) GitHub Actions CI & Release workflows.
 
+[0.1.0-rc.7]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.6...v0.1.0-rc.7
 [0.1.0-rc.6]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.5...v0.1.0-rc.6
 [0.1.0-rc.5]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.4...v0.1.0-rc.5
 [0.1.0-rc.4]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.3...v0.1.0-rc.4
