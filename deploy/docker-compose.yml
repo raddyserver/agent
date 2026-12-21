@@ -8,7 +8,7 @@ services:
   # One-shot volume initializer: ensures /etc/raddy, /etc/raddy/managed, and /data are owned by
   # 10001:10001 and seeds a minimal starter Raddyfile if the raddy_etc volume is empty.
   raddy-init:
-    image: ghcr.io/raddyserver/agent:${AGENT_VERSION:-v0.1.0-rc.7}
+    image: ghcr.io/raddyserver/agent:${AGENT_VERSION:-v0.1.0-rc.8}
     user: "0:0"
     restart: "no"
     environment:
@@ -29,7 +29,7 @@ services:
       - raddy_data:/data
 
   raddy:
-    image: ghcr.io/raddyserver/raddy:${RADDY_VERSION:-v0.6.0-rc.15}
+    image: ghcr.io/raddyserver/raddy:${RADDY_VERSION:-v0.6.0-rc.16}
     restart: unless-stopped
     depends_on:
       raddy-init:
@@ -44,7 +44,7 @@ services:
       - raddy_data:/data
 
   agent:
-    image: ghcr.io/raddyserver/agent:${AGENT_VERSION:-v0.1.0-rc.7}
+    image: ghcr.io/raddyserver/agent:${AGENT_VERSION:-v0.1.0-rc.8}
     restart: unless-stopped
     depends_on:
       raddy-init:

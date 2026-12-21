@@ -4,6 +4,11 @@ All notable changes to `raddy-agent` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-rc.8] - 2026-12-22
+
+### Changed
+- **Bundled `raddy v0.6.0-rc.16` with native Layer 4 `tls_terminate` ACME & hot auto-renewal:** Container images (`Dockerfile`), `.github/workflows/release.yml`, `deploy/docker-compose.yml`, and `deploy/agent.env.example` now bundle and target `ghcr.io/raddyserver/raddy:v0.6.0-rc.16`. Isolated `raddy validate` validates Layer 4 `tls_terminate` ACME configurations (`tls acme`, `tls <email>`, `tls { dns cloudflare|hostup ... }` inside `tls://host:port` and `layer4` blocks, as well as JSON `"tls_acme": true`) completely offline with zero filesystem or network side effects, while runtime `raddy` persists ACME state under `/data` (Docker) or `/var/lib/raddy` (`systemd`) and hot-renews certificates without dropping active streams.
+
 ## [0.1.0-rc.7] - 2026-12-21
 
 ### Changed
@@ -70,6 +75,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Cached Raddy version detection and background-sampled host CPU, memory, load average, and uptime telemetry.
   - Hardened `systemd` service unit (`deploy/raddy-agent.service`) and multi-arch (`linux/amd64`, `linux/arm64`) GitHub Actions CI & Release workflows.
 
+[0.1.0-rc.8]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.7...v0.1.0-rc.8
 [0.1.0-rc.7]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.6...v0.1.0-rc.7
 [0.1.0-rc.6]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.5...v0.1.0-rc.6
 [0.1.0-rc.5]: https://github.com/raddyserver/agent/compare/v0.1.0-rc.4...v0.1.0-rc.5
