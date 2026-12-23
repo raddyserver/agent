@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.0-rc.16
+ARG RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.0-rc.17
 FROM ${RADDY_IMAGE} AS raddy_bin
 
 FROM --platform=$BUILDPLATFORM rust:1.94.0-bookworm AS builder
@@ -45,11 +45,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 raddy \
     && useradd --uid 10001 --gid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin raddy \
-    && install -d -o 10001 -g 10001 -m 0750 /etc/raddy /etc/raddy/managed \
-    && printf ':80 {\n    respond "Hello world from Raddy!"\n}\n' > /etc/raddy/Raddyfile \
-    && printf '{"sites":[{"hosts":["*"],"tls":false,"responses":[{"path":"/","status":200,"body":"Hello world from Raddy!"}]}]}\n' > /etc/raddy/raddy.json \
-    && chown 10001:10001 /etc/raddy/Raddyfile /etc/raddy/raddy.json \
-    && chmod 0644 /etc/raddy/Raddyfile /etc/raddy/raddy.json
+    && install -d -o 10001 -g 10001 -m 0750 /etc/raddy /etc/raddy/managed
 COPY --from=builder /tmp/raddy-agent /usr/local/bin/raddy-agent
 COPY --from=raddy_bin /usr/local/bin/raddy /usr/local/bin/raddy
 USER 10001:10001

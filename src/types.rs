@@ -8,6 +8,8 @@ pub struct HealthResponse {
     #[serde(default)]
     pub agent_commit: String,
     pub raddy_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_raddy_version: Option<String>,
     pub raddy_healthy: bool,
     pub active_config_sha256: Option<String>,
     pub uptime_secs: u64,
@@ -31,6 +33,8 @@ pub struct MetricsResponse {
     #[serde(default)]
     pub agent_commit: String,
     pub raddy_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_raddy_version: Option<String>,
     pub raddy_healthy: bool,
     pub active_config_sha256: Option<String>,
     pub agent_uptime_secs: u64,

@@ -4,6 +4,16 @@ All notable changes to `raddy-agent` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0-rc.9] - 2026-12-23
+
+### Added
+- **Bundled `raddy v0.6.0-rc.17` (`udp://`, `quic://`, port ranges & wildcard ACME deduplication):** Container images (`Dockerfile`), `deploy/docker-compose.yml`, and `deploy/agent.env.example` now bundle and target `ghcr.io/raddyserver/raddy:v0.6.0-rc.17` (and mirror multi-arch images automatically to Docker Hub `raddyserver/agent:v0.1.0-rc.9`).
+- **ACME-aware reload verification & `SO_PEERCRED` exact PID signaling (`src/deploy.rs`, `src/metrics.rs`, `src/types.rs`):** Detects the live `raddy` PID directly via Linux `SO_PEERCRED` on `metrics.sock` before falling back to `systemctl` / `pkill`, extends the post-`SIGUSR1` verification window up to `90s` while `raddy` reports `reloads.in_progress == true` (preventing false auto-rollbacks during initial DNS-01 ACME certificate issuance), and surfaces `reloads.last_error` directly from `metrics.sock` in Docker and unprivileged `systemd` environments.
+- **Pre-TLS mTLS handshake rate & concurrency guards (`src/lib.rs`):** Enforces per-IP (`16`) and global (`64`) concurrent TLS handshake limits with a `5s` handshake timeout prior to acquiring main HTTP connection permits, and zero-scrubs leftover `.raddy-agent-stage-*` / `.*.raddy-tmp-*` artifacts on startup.
+
+### Changed
+- **Large port-range telemetry & validation hardening (`src/metrics.rs`, `src/api.rs`, `src/deploy.rs`, `Dockerfile`, `deploy/raddy-agent.service`):** Raised `MAX_RADDY_METRICS_BYTES` to `16 MiB` for wide port-range deployments, bounded `GET /v1/config` reads to `10 MiB`, tuned background host `sysinfo` sampling to `3s`, checked live `raddy` process liveness when `RADDY_METRICS_URL=off`, set `.current_dir(stage_dir)` on `raddy validate` with lazy validator version-skew diagnostics on failure, removed pre-baked `:80` config files from `Dockerfile` so `raddy-init` `RADDY_BOOTSTRAP_ADDR` works on fresh volumes, and raised `LimitNOFILE=262144`.
+
 ## [0.1.0-rc.8] - 2026-12-22
 
 ### Changed

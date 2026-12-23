@@ -41,9 +41,10 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
-    let (raddy_healthy, raddy_version, active_config_sha256) = tokio::join!(
+    let (raddy_healthy, raddy_version, validator_raddy_version, active_config_sha256) = tokio::join!(
         state.telemetry.check_raddy_healthz(&state.config),
         state.telemetry.raddy_version(&state.config),
+        state.telemetry.cached_validator_raddy_version(),
         sha256_file(&state.config.config_path),
     );
     Json(HealthResponse {
@@ -51,6 +52,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
         agent_version: env!("CARGO_PKG_VERSION").to_owned(),
         agent_commit: env!("RADDY_AGENT_GIT_COMMIT").to_owned(),
         raddy_version,
+        validator_raddy_version,
         raddy_healthy,
         active_config_sha256,
         uptime_secs: state.telemetry.uptime_secs(),
@@ -63,6 +65,17 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<MetricsResponse> {
 
 async fn read_config(State(state): State<Arc<AppState>>) -> Json<ConfigResponse> {
     let path = state.config.config_path.display().to_string();
+    let within_limit = tokio::fs::metadata(&state.config.config_path)
+        .await
+        .is_ok_and(|m| m.is_file() && m.len() <= MAX_BODY_BYTES as u64);
+    if !within_limit {
+        return Json(ConfigResponse {
+            path,
+            exists: false,
+            content: String::new(),
+            sha256: None,
+        });
+    }
     match tokio::fs::read_to_string(&state.config.config_path).await {
         Ok(content) => {
             let sha = sha256_bytes(content.as_bytes());

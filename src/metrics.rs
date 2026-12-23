@@ -21,10 +21,10 @@ use crate::{
 };
 
 const VERSION_CACHE_TTL: Duration = Duration::from_secs(60);
-const HOST_METRICS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const HOST_METRICS_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 const RADDY_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const RADDY_SCRAPE_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_RADDY_METRICS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_RADDY_METRICS_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RADDY_HEALTHZ_BYTES: usize = 64 * 1024;
 #[cfg(unix)]
 const MAX_UNIX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
@@ -35,6 +35,7 @@ pub struct TelemetryCollector {
     http: reqwest::Client,
     started_at: Instant,
     version_cache: RwLock<CachedVersion>,
+    validator_version_cache: RwLock<CachedVersion>,
     version_ttl: Duration,
     host_metrics: Arc<RwLock<HostMetrics>>,
     host_refresh_task: Option<JoinHandle<()>>,
@@ -85,6 +86,7 @@ impl TelemetryCollector {
             http,
             started_at: Instant::now(),
             version_cache: RwLock::new(None),
+            validator_version_cache: RwLock::new(None),
             version_ttl,
             host_metrics,
             host_refresh_task,
@@ -101,7 +103,7 @@ impl TelemetryCollector {
 
     pub async fn check_raddy_healthz(&self, config: &AgentConfig) -> bool {
         if config.is_metrics_disabled() {
-            return false;
+            return crate::deploy::is_raddy_process_alive(config).await;
         }
         #[cfg(unix)]
         if is_unix_metrics_scheme(&config.metrics_url) {
@@ -221,8 +223,18 @@ impl TelemetryCollector {
         version
     }
 
+    pub async fn cached_validator_raddy_version(&self) -> Option<String> {
+        let guard = self.validator_version_cache.read().await;
+        guard.as_ref().and_then(|(ver, _)| ver.clone())
+    }
+
+    pub async fn cache_validator_version(&self, version: Option<String>) {
+        *self.validator_version_cache.write().await = Some((version, Instant::now()));
+    }
+
     pub async fn invalidate_version_cache(&self) {
         *self.version_cache.write().await = None;
+        *self.validator_version_cache.write().await = None;
     }
 
     pub async fn host_metrics(&self) -> HostMetrics {
@@ -230,9 +242,10 @@ impl TelemetryCollector {
     }
 
     pub async fn collect(&self, config: &AgentConfig) -> MetricsResponse {
-        let (raddy_metrics, raddy_healthy, active_config_sha256, host) = tokio::join!(
+        let (raddy_metrics, raddy_healthy, validator_raddy_version, active_config_sha256, host) = tokio::join!(
             self.fetch_raddy_metrics(config),
             self.check_raddy_healthz(config),
+            self.cached_validator_raddy_version(),
             sha256_file(&config.config_path),
             self.host_metrics(),
         );
@@ -243,6 +256,7 @@ impl TelemetryCollector {
             agent_version: env!("CARGO_PKG_VERSION").to_owned(),
             agent_commit: env!("RADDY_AGENT_GIT_COMMIT").to_owned(),
             raddy_version,
+            validator_raddy_version,
             raddy_healthy,
             active_config_sha256,
             agent_uptime_secs: self.uptime_secs(),
@@ -468,6 +482,29 @@ pub(crate) fn resolve_unix_metrics_candidates(
         candidates.push(config.runtime_metrics_socket.clone());
     }
     Some(candidates)
+}
+
+/// Discovers the exact PID of the live `raddy` daemon listening on `metrics.sock` via `SO_PEERCRED`,
+/// enabling targeted `kill(pid, SIGUSR1)` without `pkill` ambiguity during `SIGUSR2` drain.
+#[cfg(target_os = "linux")]
+pub(crate) async fn detect_unix_metrics_peer_pid(config: &AgentConfig) -> Option<u32> {
+    if config.is_metrics_disabled() || !is_unix_metrics_scheme(&config.metrics_url) {
+        return None;
+    }
+    let candidates = resolve_unix_metrics_candidates(&config.metrics_url, config)?;
+    for sock_path in &candidates {
+        if let Ok(Ok(stream)) =
+            tokio::time::timeout(Duration::from_millis(500), UnixStream::connect(sock_path)).await
+            && let Ok(cred) = stream.peer_cred()
+            && let Some(raw_pid) = cred.pid()
+            && let Ok(pid) = u32::try_from(raw_pid)
+            && pid > 1
+            && pid != std::process::id()
+        {
+            return Some(pid);
+        }
+    }
+    None
 }
 
 #[cfg(unix)]

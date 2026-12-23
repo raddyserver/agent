@@ -5,7 +5,12 @@ pub mod metrics;
 pub mod tls;
 pub mod types;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use hyper_util::{
@@ -22,14 +27,51 @@ use crate::{
 };
 
 const MAX_CONCURRENT_CONNECTIONS: usize = 256;
-const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+const MAX_HANDSHAKES_PER_IP: usize = 16;
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
+struct HandshakeIpGuard {
+    table: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl HandshakeIpGuard {
+    fn try_acquire(table: &Arc<Mutex<HashMap<IpAddr, usize>>>, raw_ip: IpAddr) -> Option<Self> {
+        let ip = raw_ip.to_canonical();
+        let mut map = table.lock().unwrap_or_else(|p| p.into_inner());
+        let cur = map.get(&ip).copied().unwrap_or(0);
+        if cur >= MAX_HANDSHAKES_PER_IP {
+            return None;
+        }
+        map.insert(ip, cur + 1);
+        Some(Self {
+            table: Arc::clone(table),
+            ip,
+        })
+    }
+}
+
+impl Drop for HandshakeIpGuard {
+    fn drop(&mut self) {
+        let mut map = self.table.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cur) = map.get_mut(&self.ip) {
+            if *cur <= 1 {
+                map.remove(&self.ip);
+            } else {
+                *cur -= 1;
+            }
+        }
+    }
+}
+
 pub async fn serve(config: AgentConfig) -> Result<()> {
     let bundle = config.load_cert_bundle()?;
     let acceptor = build_mtls_acceptor(&bundle)?;
+    deploy::cleanup_stale_staging_artifacts(&config).await;
     let listen_addr = config.effective_listen();
     let listener = TcpListener::bind(listen_addr)
         .await
@@ -43,6 +85,8 @@ pub async fn serve(config: AgentConfig) -> Result<()> {
     });
     let app = api::router(state);
     let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let handshake_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let handshake_per_ip: Arc<Mutex<HashMap<IpAddr, usize>>> = Arc::new(Mutex::new(HashMap::new()));
 
     loop {
         tokio::select! {
@@ -58,19 +102,21 @@ pub async fn serve(config: AgentConfig) -> Result<()> {
                         continue;
                     }
                 };
-                let permit = match Arc::clone(&conn_semaphore).try_acquire_owned() {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        warn!(%peer, limit = MAX_CONCURRENT_CONNECTIONS, "connection limit reached; dropping connection");
-                        drop(tcp);
-                        continue;
-                    }
+                let Some(ip_hs_guard) = HandshakeIpGuard::try_acquire(&handshake_per_ip, peer.ip()) else {
+                    debug!(%peer, limit = MAX_HANDSHAKES_PER_IP, "per-IP mTLS handshake limit reached; dropping connection");
+                    drop(tcp);
+                    continue;
+                };
+                let Ok(hs_permit) = Arc::clone(&handshake_semaphore).try_acquire_owned() else {
+                    warn!(%peer, limit = MAX_CONCURRENT_HANDSHAKES, "concurrent mTLS handshake limit reached; dropping connection");
+                    drop(tcp);
+                    continue;
                 };
                 let _ = tcp.set_nodelay(true);
                 let acceptor = acceptor.clone();
                 let app = app.clone();
+                let conn_sem = Arc::clone(&conn_semaphore);
                 tokio::spawn(async move {
-                    let _permit = permit;
                     let tls = match tokio::time::timeout(
                         TLS_HANDSHAKE_TIMEOUT,
                         acceptor.accept(tcp),
@@ -84,6 +130,12 @@ pub async fn serve(config: AgentConfig) -> Result<()> {
                             debug!(%peer, "mTLS handshake timed out");
                             return;
                         }
+                    };
+                    drop(ip_hs_guard);
+                    drop(hs_permit);
+                    let Ok(_permit) = conn_sem.try_acquire_owned() else {
+                        warn!(%peer, limit = MAX_CONCURRENT_CONNECTIONS, "authenticated connection limit reached; closing connection");
+                        return;
                     };
                     let service = TowerToHyperService::new(app);
                     let mut server_builder = AutoServerBuilder::new(TokioExecutor::new());

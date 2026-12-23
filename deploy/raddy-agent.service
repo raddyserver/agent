@@ -12,7 +12,7 @@ EnvironmentFile=/etc/raddy/agent.env
 ExecStart=/usr/local/bin/raddy-agent
 Restart=on-failure
 RestartSec=2s
-LimitNOFILE=65535
+LimitNOFILE=262144
 UMask=0027
 
 # Sandboxing & least-privilege harmony with raddy.service (User=raddy, Group=raddy)

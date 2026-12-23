@@ -8,7 +8,7 @@ services:
   # One-shot volume initializer: ensures /etc/raddy, /etc/raddy/managed, and /data are owned by
   # 10001:10001 and seeds a minimal starter Raddyfile if the raddy_etc volume is empty.
   raddy-init:
-    image: ghcr.io/raddyserver/agent:${AGENT_VERSION:-v0.1.0-rc.8}
+    image: ${AGENT_IMAGE:-ghcr.io/raddyserver/agent:${AGENT_VERSION:-v0.1.0-rc.9}}
     user: "0:0"
     restart: "no"
     environment:
@@ -29,7 +29,7 @@ services:
       - raddy_data:/data
 
   raddy:
-    image: ghcr.io/raddyserver/raddy:${RADDY_VERSION:-v0.6.0-rc.16}
+    image: ${RADDY_IMAGE:-ghcr.io/raddyserver/raddy:${RADDY_VERSION:-v0.6.0-rc.17}}
     restart: unless-stopped
     depends_on:
       raddy-init:
@@ -37,6 +37,15 @@ services:
     network_mode: host
     cap_add:
       - NET_BIND_SERVICE
+    ulimits:
+      nofile:
+        soft: 1000000
+        hard: 1000000
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       - RADDY_DATA_DIR=/data
     volumes:
@@ -44,7 +53,7 @@ services:
       - raddy_data:/data
 
   agent:
-    image: ghcr.io/raddyserver/agent:${AGENT_VERSION:-v0.1.0-rc.8}
+    image: ${AGENT_IMAGE:-ghcr.io/raddyserver/agent:${AGENT_VERSION:-v0.1.0-rc.9}}
     restart: unless-stopped
     depends_on:
       raddy-init:
@@ -53,6 +62,15 @@ services:
         condition: service_started
     network_mode: host
     pid: "service:raddy"
+    ulimits:
+      nofile:
+        soft: 1000000
+        hard: 1000000
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     env_file:
       - ./agent.env
     volumes:

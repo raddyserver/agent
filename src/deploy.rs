@@ -24,6 +24,7 @@ const VALIDATE_TIMEOUT: Duration = Duration::from_secs(15);
 const RELOAD_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 const JOURNALCTL_TIMEOUT: Duration = Duration::from_secs(2);
 const RELOAD_VERIFY_TIMEOUT: Duration = Duration::from_secs(3);
+const RELOAD_IN_PROGRESS_MAX_TIMEOUT: Duration = Duration::from_secs(90);
 const RELOAD_POLL_DELAYS_MS: &[u64] = &[5, 10, 15, 25, 50, 100];
 const MAX_SCRUB_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -263,6 +264,7 @@ async fn deploy_in_stage(
     let validation = tokio::time::timeout(
         VALIDATE_TIMEOUT,
         isolated_command(&config.raddy_bin)
+            .current_dir(stage_dir)
             .arg("validate")
             .arg("--config")
             .arg(&staged_config_path)
@@ -272,9 +274,29 @@ async fn deploy_in_stage(
     .context("raddy validate timed out")?
     .with_context(|| format!("could not execute {}", config.raddy_bin.display()))?;
 
-    let stdout = String::from_utf8_lossy(&validation.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&validation.stderr).into_owned();
+    let mut stdout = String::from_utf8_lossy(&validation.stdout).into_owned();
+    let mut stderr = String::from_utf8_lossy(&validation.stderr).into_owned();
     if !validation.status.success() {
+        // Detect version skew between live `raddy` daemon and `RADDY_BIN` validator only on failure
+        // (zero extra subprocesses on healthy polls or successful deploys).
+        if let Some(bin_ver) = TelemetryCollector::detect_raddy_binary_version(config).await {
+            let norm_bin =
+                crate::metrics::normalize_raddy_version(&bin_ver).unwrap_or(bin_ver.clone());
+            telemetry
+                .cache_validator_version(Some(norm_bin.clone()))
+                .await;
+            if let Some(live_metrics) = telemetry.fetch_raddy_metrics(config).await
+                && let Some(live_ver) =
+                    crate::metrics::extract_raddy_version_from_metrics(&live_metrics)
+                && live_ver != norm_bin
+            {
+                let skew_note = format!(
+                    "\n[version skew: agent validator RADDY_BIN is {norm_bin}, while live daemon is {live_ver}]"
+                );
+                stderr.push_str(&skew_note);
+                let _ = &mut stdout;
+            }
+        }
         warn!(
             revision = ?req.revision_id,
             stderr = %stderr.trim(),
@@ -1371,6 +1393,16 @@ pub(crate) async fn trigger_reload(config: &AgentConfig) -> Result<()> {
         return Ok(());
     }
 
+    // Prefer signaling the exact live PID listening on `metrics.sock` (`SO_PEERCRED` on Linux)
+    // so `SIGUSR1` never collides across old draining + new active PIDs during `SIGUSR2` upgrades.
+    #[cfg(target_os = "linux")]
+    if let Some(peer_pid) = crate::metrics::detect_unix_metrics_peer_pid(config).await {
+        let rc = unsafe { libc::kill(peer_pid as libc::pid_t, libc::SIGUSR1) };
+        if rc == 0 {
+            return Ok(());
+        }
+    }
+
     let running_as_root = is_effective_root();
     if running_as_root {
         // Root bare-metal path: prefer `systemctl reload raddy`, fall back to `pkill -USR1 -x raddy`.
@@ -1456,11 +1488,81 @@ async fn check_pid_file_alive(_config: &AgentConfig) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn is_raddy_process_alive(config: &AgentConfig) -> bool {
+    if config.raddy_pid_file.is_some() {
+        return check_pid_file_alive(config).await.is_ok();
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                isolated_command("pgrep").args(["-x", "raddy"]).status(),
+            )
+            .await,
+            Ok(Ok(status)) if status.success()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Zero-scrubs and removes any stale `.raddy-agent-stage-*` directories or `.*.raddy-tmp-*` files
+/// left behind in `config_dir` after an abrupt process crash (`SIGKILL` / `panic = "abort"` / power loss).
+pub async fn cleanup_stale_staging_artifacts(config: &AgentConfig) {
+    let Ok(config_dir) = config.config_dir() else {
+        return;
+    };
+    let Ok(mut entries) = tokio::fs::read_dir(&config_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let is_stale_stage = name_str.starts_with(".raddy-agent-stage-");
+        let is_stale_tmp = name_str.starts_with('.') && name_str.contains(".raddy-tmp-");
+        if is_stale_stage || is_stale_tmp {
+            let path = entry.path();
+            if let Err(err) = secure_scrub_and_remove_tree(&path).await {
+                warn!(
+                    path = %path.display(),
+                    error = %format_args!("{err:#}"),
+                    "could not clean up stale staging artifact on startup"
+                );
+            } else {
+                info!(path = %path.display(), "scrubbed and removed stale staging artifact on startup");
+            }
+        }
+    }
+}
+
 fn extract_reload_counts(metrics: Option<&serde_json::Value>) -> Option<(u64, u64)> {
     let reloads = metrics?.get("reloads")?;
     let ok = reloads.get("ok")?.as_u64()?;
     let err = reloads.get("error")?.as_u64()?;
     Some((ok, err))
+}
+
+fn extract_reload_in_progress(metrics: &serde_json::Value) -> bool {
+    metrics
+        .get("reloads")
+        .and_then(|r| r.get("in_progress"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn extract_metrics_reload_error(metrics: &serde_json::Value) -> Option<String> {
+    metrics
+        .get("reloads")
+        .and_then(|r| r.get("last_error"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 async fn verify_reload(
@@ -1475,7 +1577,9 @@ async fn verify_reload(
     }
 
     let allow_journalctl = config.reload_cmd.is_none() && config.raddy_pid_file.is_none();
-    let deadline = tokio::time::Instant::now() + RELOAD_VERIFY_TIMEOUT;
+    let started = tokio::time::Instant::now();
+    let mut deadline = started + RELOAD_VERIFY_TIMEOUT;
+    let max_deadline = started + RELOAD_IN_PROGRESS_MAX_TIMEOUT;
     let mut step = 0usize;
     let mut saw_metrics = false;
 
@@ -1495,9 +1599,19 @@ async fn verify_reload(
             && let Some((ok_now, err_now)) = extract_reload_counts(Some(&metrics))
         {
             saw_metrics = true;
+            if extract_reload_in_progress(&metrics) {
+                let extended =
+                    (tokio::time::Instant::now() + RELOAD_VERIFY_TIMEOUT).min(max_deadline);
+                if extended > deadline {
+                    deadline = extended;
+                }
+            }
             match before {
                 Some((ok_before, err_before)) => {
                     if err_now > err_before || (ok_now < ok_before && err_now > 0) {
+                        if let Some(detail) = extract_metrics_reload_error(&metrics) {
+                            bail!("raddy rejected reload: {detail}");
+                        }
                         if allow_journalctl && let Some(detail) = recent_raddy_reload_error().await
                         {
                             bail!("raddy rejected reload: {detail}");
@@ -1512,6 +1626,9 @@ async fn verify_reload(
                 }
                 None => {
                     if err_now > 0 {
+                        if let Some(detail) = extract_metrics_reload_error(&metrics) {
+                            bail!("raddy rejected reload: {detail}");
+                        }
                         if allow_journalctl && let Some(detail) = recent_raddy_reload_error().await
                         {
                             bail!("raddy rejected reload: {detail}");
