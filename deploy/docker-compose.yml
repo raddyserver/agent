@@ -29,7 +29,7 @@ services:
       - raddy_data:/data
 
   raddy:
-    image: ${RADDY_IMAGE:-ghcr.io/raddyserver/raddy:${RADDY_VERSION:-v0.6.0-rc.17}}
+    image: ${RADDY_IMAGE:-ghcr.io/raddyserver/raddy:${RADDY_VERSION:-v0.6.1}}
     restart: unless-stopped
     depends_on:
       raddy-init:

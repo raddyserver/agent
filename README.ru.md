@@ -18,7 +18,7 @@
 - **Атомарная подмена `managed/` с чистого листа и затирание секретов:** Каталог `<stage_dir>/managed` формируется строго из файлов текущей ревизии (откреплённые, переименованные или отозванные TLS-ключи `.key` никогда не переносятся из прошлых ревизий), каждый файл и каталог синхронизируется на диск через `fsync`, подмена `managed/` выполняется одной атомарной операцией VFS через Linux `renameat2(RENAME_EXCHANGE)` (с переносимым резервным механизмом), а после успешной перезагрузки старые файлы секретов перезаписываются нулями (`fsync`) перед удалением.
 - **Проверка перезагрузки `SIGUSR1` и автоматический откат:** После отправки `SIGUSR1` агент опрашивает локальные эндпоинты `/metrics?format=json` (`reloads.ok` / `reloads.error`) и `/healthz`. Если метрики недоступны, счётчик `reloads.error` увеличился или `/healthz` вернул ошибку, `raddy-agent` атомарно возвращает предыдущую конфигурацию и дерево `managed/`, после чего повторно отправляет сигнал `raddy`.
 - **Автообнаружение Unix-сокета метрик без ручной настройки:** При значении по умолчанию `RADDY_METRICS_URL=unix/metrics.sock` агент автоматически проверяет `/etc/raddy/metrics.sock` (общий том в Docker) и `/run/raddy/metrics.sock` (`RuntimeDirectory=raddy` в `systemd`), пропуская отсутствующие или устаревшие (`ECONNREFUSED`) сокеты.
-- **Нативная поддержка HTTPS/L4 ACME, `tls internal` и управляемых TLS-сертификатов:** Бесшовно проверяет и развёртывает профили с нативным HTTPS и Layer 4 `tls_terminate` ACME в Raddy `v0.6.0-rc.17` (`tls acme`, HTTP-01, Cloudflare/HostUp DNS-01 и горячее автопродление без разрыва соединений), локальным УЦ `tls internal` (именованные домены, wildcard-хосты, IP-литералы, catch-all on-demand SNI и Layer 4 терминация TLS), а также ACME и самоподписанными сертификатами из `raddy-panel`. Изолированный `raddy validate` выполняется полностью автономно без обращения к диску и сети, а рабочий процесс `raddy` сохраняет состояние ACME и двухзвенного локального УЦ в `/data` (Docker) или `/var/lib/raddy` (`systemd`).
+- **Нативная поддержка HTTPS/L4 ACME, `tls internal`, Unix-сокетов сайтов и управляемых TLS-сертификатов:** Бесшовно проверяет и развёртывает профили с нативным HTTPS и Layer 4 `tls_terminate` ACME в Raddy `v0.6.1` (`tls acme`, HTTP-01, Cloudflare/HostUp DNS-01 и горячее автопродление без разрыва соединений), локальным УЦ `tls internal` (именованные домены, wildcard-хосты, IP-литералы, catch-all on-demand SNI и Layer 4 терминация TLS), HTTP/HTTPS-сайтами на Unix-сокетах (`unix//...`, `bind unix//...`, `proxy_protocol`), а также ACME и самоподписанными сертификатами из `raddy-panel`. Изолированный `raddy validate` выполняется полностью автономно без обращения к диску и сети, а рабочий процесс `raddy` сохраняет состояние ACME и двухзвенного локального УЦ в `/data` (Docker) или `/var/lib/raddy` (`systemd`).
 - **Защита от гонок и переполнения диска:** Неблокирующий мьютекс развёртывания/перезагрузки мгновенно возвращает `HTTP 409 Conflict` (`stage: "busy"`) при параллельных запросах; предварительная проверка `statvfs` убеждается в наличии свободного места на диске (`2× размер полезной нагрузки + 4 МиБ` запаса); дочерние процессы (`raddy validate`, `pkill`) запускаются с `env_clear()`, исключая утечку `NODE_CERT` через переменные окружения.
 
 ---
@@ -34,10 +34,10 @@
        │
        ├─ 1. try_lock() мьютекса деплоя (возвращает 409 Conflict, если занят)
        ├─ 2. Проверка относительных путей, формата конфига и свободного места (statvfs)
-       ├─ 3. Чистый 0700 staging-каталог (.raddy-agent-stage-<pid>-<seq>/):
+       ├─ 3. Чистый 0700 staging-каталог (.ras-<pid>-<seq>/):
        │       ├─ Raddyfile / raddy.json (0644, fsync)
        │       └─ managed/...            (0750 каталоги, 0600 секреты, 0644 файлы, fsync)
-       ├─ 4. Изолированный `raddy validate --config <stage>/Raddyfile` (env_clear)
+       ├─ 4. Изолированный `raddy validate --config Raddyfile` внутри stage-каталога (env_clear)
        ├─ 5. Атомарный `renameat2(RENAME_EXCHANGE)` для managed/ + rename конфига
        ├─ 6. Сигнал `SIGUSR1` -> опрос `/metrics?format=json` и `/healthz` через Unix-сокет
        │       ├─ Успех  -> затирание нулями и удаление предыдущего снимка
@@ -50,7 +50,7 @@
 
 ## Быстрый старт — Docker Compose (`raddy` + `raddy-agent`)
 
-`deploy/docker-compose.yml` запускает `raddy` (`v0.6.0-rc.17`) и `raddy-agent` (`v0.1.0-rc.9`) в сетевом режиме хоста (`network_mode: host`) для сохранения реальных клиентских IPv4/IPv6-адресов и нулевых накладных расходов Docker NAT:
+`deploy/docker-compose.yml` запускает `raddy` (`v0.6.1`) и `raddy-agent` (`v0.1.0-rc.9`) в сетевом режиме хоста (`network_mode: host`) для сохранения реальных клиентских IPv4/IPv6-адресов и нулевых накладных расходов Docker NAT:
 
 1. **`raddy-init`** однократно выполняется при старте и инициализирует `/etc/raddy`, `/etc/raddy/managed` (`0750`, `10001:10001`), `/data` (`0700`, `10001:10001`) и стартовый `Raddyfile` (`:80 { respond "Hello world from Raddy!" }`), если том `raddy_etc` пуст.
 2. **`raddy`** работает от `10001:10001` с `cap_add: [NET_BIND_SERVICE]`, сохраняет состояние ACME и локального УЦ `tls internal` в `/data` (`RADDY_DATA_DIR=/data`) и публикует метрики и `/healthz` на Unix-сокете `/etc/raddy/metrics.sock` (`0600`) в общем томе `raddy_etc` — открывать TCP-порт метрик или указывать `metrics_addr` в `Raddyfile` не требуется.
@@ -79,7 +79,7 @@ docker compose exec agent raddy --version
 
 ## Быстрый старт — Bare-Metal Linux (`systemd`)
 
-Юнит `deploy/raddy-agent.service` спроектирован для совместной работы с [`raddy.service`](https://github.com/raddyserver/raddy/blob/v0.6.0-rc.17/deploy/raddy.service):
+Юнит `deploy/raddy-agent.service` спроектирован для совместной работы с [`raddy.service`](https://github.com/raddyserver/raddy/blob/v0.6.1/deploy/raddy.service):
 
 - `raddy.service` работает от `User=raddy`, `Group=raddy` с `ReadOnlyPaths=/etc/raddy`, `ReadWritePaths=/var/lib/raddy` (сохраняя состояние ACME и локального УЦ `tls internal` в `/var/lib/raddy/pki/local`) и `RuntimeDirectory=raddy` (создаёт сокет `/run/raddy/metrics.sock` с правами `0660`).
 - `raddy-agent.service` работает от `User=raddy`, `Group=raddy` с `ProtectSystem=strict`, `ReadWritePaths=/etc/raddy -/run/raddy` и `UMask=0027`.
@@ -260,7 +260,7 @@ cargo build --locked --release
 ```sh
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  --build-arg RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.0-rc.17 \
+  --build-arg RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.1 \
   --build-arg GIT_COMMIT="$(git rev-parse --short=12 HEAD)" \
   -t ghcr.io/raddyserver/agent:v0.1.0-rc.9 .
 ```

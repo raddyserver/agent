@@ -695,9 +695,9 @@ mod tests {
 
         // Staging dir must be cleaned up synchronously before deploy() returns.
         let leftover_stage = std::fs::read_dir(tmp.path()).unwrap().flatten().any(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with(".raddy-agent-stage-")
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.starts_with(".ras-") || s.starts_with(".raddy-agent-stage-")
         });
         assert!(!leftover_stage, "staging directory must be cleaned up");
 
@@ -1950,6 +1950,63 @@ mod tests {
             select_target_owner(0, Some((0, 997)), None, None),
             Some(TargetOwner { uid: 0, gid: 997 }),
             "root agent on root:raddy /etc/raddy without raddy user adopts group GID"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn short_staging_dir_relative_validate_arg_and_legacy_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("Raddyfile");
+        let fake_raddy = tmp.path().join("fake-raddy-rc11.sh");
+        write_executable_script(
+            &fake_raddy,
+            "#!/bin/sh\n\
+            if [ \"$1\" = \"--version\" ]; then echo \"raddy 0.6.1\"; exit 0; fi\n\
+            if [ \"$1\" != \"validate\" ] || [ \"$2\" != \"--config\" ] || [ \"$3\" != \"Raddyfile\" ]; then\n\
+                echo \"expected relative Raddyfile arg, got: $*\" >&2\n\
+                exit 1\n\
+            fi\n\
+            cwd_base=$(basename \"$PWD\")\n\
+            case \"$cwd_base\" in .ras-*) ;; *) echo \"expected .ras-* stage dir, got: $cwd_base\" >&2; exit 1 ;; esac\n\
+            exit 0\n",
+        );
+
+        let cfg = test_agent_config(fake_raddy, cfg_path, Some("true".to_owned()));
+        let telemetry = TelemetryCollector::new();
+        let deploy = DeployManager::new();
+
+        let resp = deploy
+            .deploy(
+                &cfg,
+                &telemetry,
+                DeployRequest {
+                    revision_id: Some("rev-rc11".to_owned()),
+                    format: "caddyfile".to_owned(),
+                    content: "unix/rel/site.sock|0666 {\n    respond \"ok\" 200\n}\n".to_owned(),
+                    files: Vec::new(),
+                    dry_run: true,
+                },
+            )
+            .await;
+        assert!(resp.ok, "dry-run validation failed: {:?}", resp.error);
+
+        // Both compact `.ras-*` and legacy `.raddy-agent-stage-*` stale dirs are scrubbed on startup.
+        let stale_new = tmp.path().join(".ras-dead-1");
+        let stale_old = tmp.path().join(".raddy-agent-stage-12345-1");
+        std::fs::create_dir_all(&stale_new).unwrap();
+        std::fs::create_dir_all(&stale_old).unwrap();
+        std::fs::write(stale_new.join("secret.key"), "SECRET").unwrap();
+        std::fs::write(stale_old.join("secret.key"), "SECRET").unwrap();
+
+        deploy::cleanup_stale_staging_artifacts(&cfg).await;
+        assert!(
+            !stale_new.exists(),
+            ".ras-* stale stage dir must be removed"
+        );
+        assert!(
+            !stale_old.exists(),
+            "legacy .raddy-agent-stage-* stale dir must be removed"
         );
     }
 }

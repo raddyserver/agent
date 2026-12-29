@@ -18,7 +18,7 @@ Lightweight, zero-root **TLS 1.3 mutual TLS (mTLS)** node agent for centralized 
 - **Clean-Slate Atomic Swap & Zero-Scrubbing:** Builds `<stage_dir>/managed` strictly from the active revision's file payload (detached, renamed, or revoked TLS `.key` files are never carried forward), `fsync`s every file and directory, swaps `managed/` atomically in a single VFS operation via Linux `renameat2(RENAME_EXCHANGE)` (with portable fallback), and overwrites old snapshot files with zero bytes (`fsync`) before unlinking once reload succeeds.
 - **Verified `SIGUSR1` Reload & Automatic Rollback:** Polls Raddy's local `/metrics?format=json` (`reloads.ok` / `reloads.error`) and `/healthz` after signaling `SIGUSR1`. If metrics are unreachable, `reloads.error` increments, or `/healthz` fails, `raddy-agent` atomically restores the previous configuration and `managed/` tree and re-signals `raddy`.
 - **Zero-Config Unix Metrics Socket Auto-Discovery:** With default `RADDY_METRICS_URL=unix/metrics.sock`, automatically discovers both `/etc/raddy/metrics.sock` (Docker shared volume) and `/run/raddy/metrics.sock` (`systemd` `RuntimeDirectory=raddy`), skipping absent or stale (`ECONNREFUSED`) sockets.
-- **Native HTTPS/L4 ACME, `tls internal` & Managed TLS Support:** Seamlessly validates and deploys profiles using Raddy `v0.6.0-rc.17`'s native HTTPS and Layer 4 `tls_terminate` ACME (`tls acme`, HTTP-01, Cloudflare/HostUp DNS-01, and zero-drop hot auto-renewal), `tls internal` Local Authority (named hosts, wildcards, IP literals, catch-all on-demand SNI, and Layer 4 TLS termination), and panel-managed ACME or self-signed TLS certificate/key pairs. Isolated `raddy validate` runs completely offline without touching persistent PKI/ACME storage, while live `raddy` persists ACME and 2-tier Local Authority state under `/data` (Docker) or `/var/lib/raddy` (`systemd`).
+- **Native HTTPS/L4 ACME, `tls internal`, Unix Socket Listeners & Managed TLS Support:** Seamlessly validates and deploys profiles using Raddy `v0.6.1`'s native HTTPS and Layer 4 `tls_terminate` ACME (`tls acme`, HTTP-01, Cloudflare/HostUp DNS-01, and zero-drop hot auto-renewal), `tls internal` Local Authority (named hosts, wildcards, IP literals, catch-all on-demand SNI, and Layer 4 TLS termination), HTTP/HTTPS Unix domain socket site listeners (`unix//...`, `bind unix//...`, `proxy_protocol`), and panel-managed ACME or self-signed TLS certificate/key pairs. Isolated `raddy validate` runs completely offline without touching persistent PKI/ACME storage, while live `raddy` persists ACME and 2-tier Local Authority state under `/data` (Docker) or `/var/lib/raddy` (`systemd`).
 - **Concurrency & Disk Safety:** Non-blocking deploy/reload mutex returns `HTTP 409 Conflict` (`stage: "busy"`) to concurrent mutations; pre-flight `statvfs` check verifies free disk space (`2× payload + 4 MiB` headroom) before staging; child subprocesses (`raddy validate`, `pkill`) run with `env_clear()` so `NODE_CERT` never leaks into child environments.
 
 ---
@@ -34,10 +34,10 @@ Lightweight, zero-root **TLS 1.3 mutual TLS (mTLS)** node agent for centralized 
        │
        ├─ 1. try_lock() deploy mutex (returns 409 Conflict if busy)
        ├─ 2. Pre-flight path validation, format check & statvfs disk budget
-       ├─ 3. Clean-slate 0700 stage (.raddy-agent-stage-<pid>-<seq>/):
+       ├─ 3. Clean-slate 0700 stage (.ras-<pid>-<seq>/):
        │       ├─ Raddyfile / raddy.json (0644, fsync)
        │       └─ managed/...            (0750 dirs, 0600 secrets, 0644 files, fsync)
-       ├─ 4. Isolated `raddy validate --config <stage>/Raddyfile` (env_clear)
+       ├─ 4. Isolated `raddy validate --config Raddyfile` inside stage dir (env_clear)
        ├─ 5. Atomic `renameat2(RENAME_EXCHANGE)` on managed/ + atomic rename on config
        ├─ 6. Signal `SIGUSR1` -> poll `/metrics?format=json` & `/healthz` over Unix socket
        │       ├─ Success -> zero-overwrite & unlink previous snapshot
@@ -50,7 +50,7 @@ Lightweight, zero-root **TLS 1.3 mutual TLS (mTLS)** node agent for centralized 
 
 ## Quick Start — Docker Compose (`raddy` + `raddy-agent`)
 
-`deploy/docker-compose.yml` runs `raddy` (`v0.6.0-rc.17`) and `raddy-agent` (`v0.1.0-rc.9`) in host network mode (`network_mode: host`) for native client IPv4/IPv6 preservation and zero NAT overhead:
+`deploy/docker-compose.yml` runs `raddy` (`v0.6.1`) and `raddy-agent` (`v0.1.0-rc.9`) in host network mode (`network_mode: host`) for native client IPv4/IPv6 preservation and zero NAT overhead:
 
 1. **`raddy-init`** runs once at startup to initialize `/etc/raddy`, `/etc/raddy/managed` (`0750`, `10001:10001`), `/data` (`0700`, `10001:10001`), and a minimal starter `Raddyfile` (`:80 { respond "Hello world from Raddy!" }`) when `raddy_etc` is empty.
 2. **`raddy`** runs as `10001:10001` with `cap_add: [NET_BIND_SERVICE]`, persists ACME and `tls internal` Local Authority state in `/data` (`RADDY_DATA_DIR=/data`), and exposes its metrics/health endpoint on `/etc/raddy/metrics.sock` (`0600`) inside the shared `raddy_etc` volume — no TCP metrics port or `metrics_addr` directive in `Raddyfile` is required.
@@ -79,7 +79,7 @@ docker compose exec agent raddy --version
 
 ## Quick Start — Bare-Metal Linux (`systemd`)
 
-`deploy/raddy-agent.service` is designed to pair directly with [`raddy.service`](https://github.com/raddyserver/raddy/blob/v0.6.0-rc.17/deploy/raddy.service):
+`deploy/raddy-agent.service` is designed to pair directly with [`raddy.service`](https://github.com/raddyserver/raddy/blob/v0.6.1/deploy/raddy.service):
 
 - `raddy.service` runs as `User=raddy`, `Group=raddy` with `ReadOnlyPaths=/etc/raddy`, `ReadWritePaths=/var/lib/raddy` (persisting ACME and `tls internal` Local Authority state under `/var/lib/raddy/pki/local`), and `RuntimeDirectory=raddy` (binding `/run/raddy/metrics.sock` with mode `0660`).
 - `raddy-agent.service` runs as `User=raddy`, `Group=raddy` with `ProtectSystem=strict`, `ReadWritePaths=/etc/raddy -/run/raddy`, and `UMask=0027`.
@@ -260,7 +260,7 @@ Multi-architecture Docker build (`linux/amd64` and `linux/arm64`):
 ```sh
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  --build-arg RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.0-rc.17 \
+  --build-arg RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.1 \
   --build-arg GIT_COMMIT="$(git rev-parse --short=12 HEAD)" \
   -t ghcr.io/raddyserver/agent:v0.1.0-rc.9 .
 ```

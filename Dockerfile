@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-ARG RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.0-rc.17
+ARG RADDY_IMAGE=ghcr.io/raddyserver/raddy:v0.6.1
 FROM ${RADDY_IMAGE} AS raddy_bin
 
 FROM --platform=$BUILDPLATFORM rust:1.94.0-bookworm AS planner

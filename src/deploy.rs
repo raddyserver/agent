@@ -186,10 +186,11 @@ impl DeployManager {
         // 3. Pre-flight statvfs free disk space check on config_dir before staging files.
         ensure_sufficient_disk_space(&config_dir, &req).await?;
 
-        // 4. Build an isolated 0o700 staging directory under config_dir so `raddy validate`
-        //    resolves relative paths (`managed/...`) identically to live execution.
+        // 4. Build an isolated 0o700 staging directory under config_dir with a compact prefix
+        //    (`.ras-<pid>-<seq>`) so `raddy validate` resolves relative paths (`managed/...`,
+        //    `unix/...`) identically to live execution without inflating `sun_path` budgets.
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let stage_dir = config_dir.join(format!(".raddy-agent-stage-{}-{seq}", std::process::id()));
+        let stage_dir = config_dir.join(format!(".ras-{:x}-{seq:x}", std::process::id()));
         create_dir_private(&stage_dir).await?;
         let stage_cleanup = RemoveDirGuard::new(stage_dir.clone());
 
@@ -227,7 +228,8 @@ async fn deploy_in_stage(
     }
     sync_dir_tree(&stage_managed_dir).await?;
 
-    let staged_config_path = stage_dir.join(staged_config_filename(config));
+    let staged_filename = staged_config_filename(config);
+    let staged_config_path = stage_dir.join(&staged_filename);
     write_bytes_with_mode(
         &staged_config_path,
         req.content.as_bytes(),
@@ -261,13 +263,15 @@ async fn deploy_in_stage(
     };
 
     // Validate staged config with the local `raddy` binary (scrubbed env, never mutates live files).
+    // Pass the relative filename inside `current_dir(stage_dir)` so relative `unix/...` socket
+    // listener paths are not prefixed with `stage_dir` during `sun_path` length validation.
     let validation = tokio::time::timeout(
         VALIDATE_TIMEOUT,
         isolated_command(&config.raddy_bin)
             .current_dir(stage_dir)
             .arg("validate")
             .arg("--config")
-            .arg(&staged_config_path)
+            .arg(staged_filename)
             .output(),
     )
     .await
@@ -1509,8 +1513,9 @@ pub(crate) async fn is_raddy_process_alive(config: &AgentConfig) -> bool {
     }
 }
 
-/// Zero-scrubs and removes any stale `.raddy-agent-stage-*` directories or `.*.raddy-tmp-*` files
-/// left behind in `config_dir` after an abrupt process crash (`SIGKILL` / `panic = "abort"` / power loss).
+/// Zero-scrubs and removes any stale `.ras-*` / `.raddy-agent-stage-*` directories or
+/// `.*.raddy-tmp-*` files left behind in `config_dir` after an abrupt process crash
+/// (`SIGKILL` / `panic = "abort"` / power loss).
 pub async fn cleanup_stale_staging_artifacts(config: &AgentConfig) {
     let Ok(config_dir) = config.config_dir() else {
         return;
@@ -1523,7 +1528,8 @@ pub async fn cleanup_stale_staging_artifacts(config: &AgentConfig) {
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        let is_stale_stage = name_str.starts_with(".raddy-agent-stage-");
+        let is_stale_stage =
+            name_str.starts_with(".ras-") || name_str.starts_with(".raddy-agent-stage-");
         let is_stale_tmp = name_str.starts_with('.') && name_str.contains(".raddy-tmp-");
         if is_stale_stage || is_stale_tmp {
             let path = entry.path();
